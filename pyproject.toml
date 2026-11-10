@@ -1,0 +1,25 @@
+[project]
+name = "lab-reimbursement"
+version = "0.1.1"
+description = "课题组报销整理工作台"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "PySide6-Essentials>=6.8,<7",
+    "pypdfium2>=4.30,<6",
+    "Pillow>=11,<13",
+    "pypdf>=5,<8",
+    "xlsxwriter>=3.2,<4",
+    "rapidocr>=3.4,<4",
+    "onnxruntime>=1.20,<2",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "pyinstaller>=6.12,<7"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

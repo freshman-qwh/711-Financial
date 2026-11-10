@@ -1,0 +1,9 @@
+.venv/
+.uv-cache/
+.python/
+__pycache__/
+.pytest_cache/
+/build/
+/dist/
+/output/
+/models/*.onnx
