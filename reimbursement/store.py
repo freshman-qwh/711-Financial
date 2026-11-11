@@ -201,6 +201,16 @@ class Store:
             self._db.execute("UPDATE batches SET person = ?, unit = ?, date = ? WHERE id = ?", (*values, id))
             return Batch(**dict(self._row("batches", id)))
 
+    def delete_batch(self, id: int) -> None:
+        with self._transaction():
+            self._row("batches", id)
+            blobs = [row["blob_name"] for row in self._batch_rows("attachments", id)]
+            self._db.execute("DELETE FROM attachments WHERE batch_id = ?", (id,))
+            self._db.execute("DELETE FROM expenses WHERE batch_id = ?", (id,))
+            self._db.execute("DELETE FROM trips WHERE batch_id = ?", (id,))
+            self._db.execute("DELETE FROM batches WHERE id = ?", (id,))
+        self._remove_unused_blobs(blobs)
+
     @staticmethod
     def _batch_fields(person: str, unit: str, date: str) -> tuple[str, str, str]:
         return (
@@ -553,16 +563,19 @@ class Store:
             self._promote_matching_legacy(row["expense_id"])
             self._db.execute("DELETE FROM attachments WHERE id = ?", (id,))
             self._reconcile_expense_vouchers(row["expense_id"])
+        self._remove_unused_blobs([row["blob_name"]])
 
+    def _remove_unused_blobs(self, names: Iterable[str]) -> None:
         # Only remove an app-owned blob after committing the row removal and
         # checking that a concurrent import or another batch does not use it.
         with self._transaction():
-            still_used = self._db.execute(
-                "SELECT 1 FROM attachments WHERE blob_name = ? LIMIT 1", (row["blob_name"],),
-            ).fetchone()
-            if still_used is None:
-                with suppress(OSError):
-                    (self._files / row["blob_name"]).unlink(missing_ok=True)
+            for name in set(names):
+                still_used = self._db.execute(
+                    "SELECT 1 FROM attachments WHERE blob_name = ? LIMIT 1", (name,),
+                ).fetchone()
+                if still_used is None and Path(name).name == name:
+                    with suppress(OSError):
+                        (self._files / name).unlink(missing_ok=True)
 
     def get_setting(self, key: str, default: str = "") -> str:
         row = self._db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()

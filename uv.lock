@@ -86,7 +86,7 @@ wheels = [
 
 [[package]]
 name = "lab-reimbursement"
-version = "0.1.4"
+version = "0.1.5"
 source = { virtual = "." }
 dependencies = [
     { name = "onnxruntime", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'" },

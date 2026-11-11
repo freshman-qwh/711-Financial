@@ -92,7 +92,8 @@ def test_compact_window_keeps_actions_and_amount_accessible(qt, workspace):
     window.resize(940, 600)
     qt.processEvents()
     assert window.width() == 940 and window.height() == 600
-    assert window.detail_tabs.height() >= 210
+    assert window.detail_tabs.height() >= 150
+    assert window.detail_tabs.geometry().bottom() < window.action_panel.geometry().top()
     assert window.expense_inputs[2].isVisibleTo(window)
     assert window.details_split.sizes()[1] > 0
     assert window.export_button.isVisibleTo(window)

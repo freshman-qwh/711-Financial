@@ -83,10 +83,22 @@ def test_selected_material_can_be_confirmed_without_separate_voucher_save(qt, tm
         window.reload_batches(batch.id)
         lane = window.lanes["日常"]
         lane.setCurrentItem(lane.topLevelItem(0))
+        window.show()
+        window.activateWindow()
+        qt.processEvents()
         click_button(qt, window, "新建报销项目")
+        qt.processEvents()
+        assert window.expense_inputs[0].hasFocus()
+        assert window.form_panel.property("creating") and window.entry_hint.isVisible()
+        window.resize(940, 600)
+        qt.processEvents()
+        assert window.size().width() == 940 and window.size().height() == 600
+        assert window.detail_tabs.geometry().bottom() < window.action_panel.geometry().top()
+        window.resize(1180, 760)
         assert "待整理附件 1 份" in window.progress_label.text()
         assert not store.snapshot(batch.id).expenses
         click_button(qt, window, "取消新建")
+        assert not window.form_panel.property("creating") and window.entry_hint.isHidden()
         assert window.expense_inputs is None
         assert window.current_attachment.id == item.id
         assert not store.snapshot(batch.id).expenses
@@ -101,6 +113,7 @@ def test_selected_material_can_be_confirmed_without_separate_voucher_save(qt, tm
         day.setText("2026-08-24")
         click_button(qt, window, "确认并计入")
         saved = store.snapshot(batch.id)
+        assert not window.form_panel.property("creating")
         assert saved.attachments[0].invoice_number == "12345678901234567890"
         assert saved.expenses[0].status == "included"
         assert "¥433.38" in window.summary.text()

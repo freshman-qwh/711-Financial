@@ -3,8 +3,9 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+from sqlite3 import Error as DatabaseError
 
-from PySide6.QtCore import QByteArray, QDate, QMimeData, QObject, QRunnable, QThreadPool, Qt, Signal
+from PySide6.QtCore import QByteArray, QDate, QEvent, QMimeData, QObject, QRunnable, QThreadPool, Qt, Signal
 from PySide6.QtGui import QColor, QDrag, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCalendarWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -43,6 +44,7 @@ QPushButton, QComboBox, QLineEdit {
     border-radius: 5px; padding: 5px 9px; min-height: 20px;
 }
 QPushButton:hover { background: #eef4fa; border-color: #7f9dbb; }
+QPushButton[major="true"] { font-size: 14px; padding: 8px 12px; min-height: 22px; }
 QPushButton:focus, QComboBox:focus, QLineEdit:focus { border: 1px solid #4274a4; }
 QPushButton:disabled { color: #6f8195; background: #edf1f6; }
 QPushButton#primary { color: #fff; background: #1c4873; border-color: #1c4873; font-weight: 600; }
@@ -72,12 +74,16 @@ QTabWidget#details QTabBar::tab:selected {
     background: #e5f0fc; color: #1c4873; border-bottom: 2px solid #4274a4; font-weight: 600;
 }
 QFrame#previewRule { color: #dbe3ed; }
+QFrame#projectEditor { border: 3px solid transparent; border-radius: 7px; }
+QFrame#projectEditor[creating="true"] { border-color: #3275b8; }
+QLabel#entryHint { color: #1c4873; background: #eaf3ff; padding: 5px; border-radius: 4px; }
 QWidget#recognitionDetail { background: #f4f7fb; border-radius: 5px; }
 """
 
 
-def button(label, action, primary=False):
+def button(label, action, primary=False, *, large=False):
     item = QPushButton(label)
+    item.setProperty("major", primary or large)
     if primary:
         item.setObjectName("primary")
     item.clicked.connect(action)
@@ -354,6 +360,7 @@ def status_icon(mark, color):
 class Preview(QScrollArea):
     zoom_changed = Signal()
     detail_requested = Signal()
+    expand_requested = Signal()
     MIN_ZOOM = 0.05
     MAX_ZOOM = 2.0
 
@@ -364,11 +371,21 @@ class Preview(QScrollArea):
         self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image.setWordWrap(True)
         self.setWidget(self.image)
+        self.image.installEventFilter(self)
+        self.viewport().installEventFilter(self)
+        self.setToolTip("双击预览放大查看")
         self.pixmap = QPixmap()
         self.base_width = 0
         self.zoom = None
         self.detail_pending = False
         self.setMinimumHeight(80)
+
+    def eventFilter(self, watched, event):
+        if (watched in (self.image, self.viewport()) and event.type() == QEvent.Type.MouseButtonDblClick
+                and event.button() == Qt.MouseButton.LeftButton and self.base_width):
+            self.expand_requested.emit()
+            return True
+        return super().eventFilter(watched, event)
 
     def message(self, text):
         self.pixmap = QPixmap()
@@ -442,7 +459,7 @@ class MainWindow(QMainWindow):
         self.lane_labels = {}
         self.import_buttons = []
         self.jobs = set()
-        self.ocr_jobs = set()
+        self.ocr_jobs = {}
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         self.stopping = False
@@ -476,7 +493,7 @@ class MainWindow(QMainWindow):
         self.batch_picker.setPlaceholderText("请先新建批次")
         self.batch_picker.currentIndexChanged.connect(self.choose_batch)
         title.addWidget(self.batch_picker, 1)
-        title.addWidget(button("新建批次", self.edit_batch))
+        title.addWidget(button("新建批次", self.edit_batch, large=True))
         more = QPushButton("更多")
         menu = QMenu(more)
         self.edit_batch_action = menu.addAction("编辑当前批次", lambda: self.edit_batch(True))
@@ -485,6 +502,8 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction("补件提示设置", self.edit_settings)
         menu.addAction("使用说明与快捷键", self.show_help)
+        menu.addSeparator()
+        self.delete_batch_action = menu.addAction("删除当前批次…", self.delete_batch)
         more.setMenu(menu)
         title.addWidget(more)
         self.export_button = button("预览并导出", self.open_export, True)
@@ -580,7 +599,7 @@ class MainWindow(QMainWindow):
             lane.dropped_files.connect(self.import_files)
             lane.dropped_items.connect(self.move_items)
             lane_layout.addWidget(lane)
-            add_files = button("添加附件", partial(self.pick_files, category))
+            add_files = button("添加附件", partial(self.pick_files, category), large=True)
             add_files.setToolTip(f"添加到{category}；选中项目时会直接加入该项目。也可拖入 PDF、JPG、PNG。")
             self.import_buttons.append(add_files)
             lane_layout.addWidget(add_files)
@@ -592,8 +611,8 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         self.selection_hint = label("", "muted")
         board_layout.addWidget(self.selection_hint)
-        self.new_expense_button = button("新建报销项目", self.new_expense)
-        self.join_expense_button = button("加入已有项目", partial(self.group_selected, existing=True))
+        self.new_expense_button = button("新建报销项目", self.new_expense, True)
+        self.join_expense_button = button("加入已有项目", partial(self.group_selected, existing=True), large=True)
         actions.addWidget(self.new_expense_button)
         actions.addWidget(self.join_expense_button)
         actions.addStretch()
@@ -615,7 +634,7 @@ class MainWindow(QMainWindow):
         context.addWidget(self.detail_status)
         inspector_layout.addLayout(context)
         self.detail_tabs = QTabWidget(objectName="details")
-        self.detail_tabs.setMinimumHeight(230)
+        self.detail_tabs.setMinimumHeight(150)
         self.detail_tabs.setAccessibleName("报销详情")
         self.project_scroll, self.project_form = detail_form()
         self.attachment_scroll, self.attachment_layout = detail_form()
@@ -655,6 +674,7 @@ class MainWindow(QMainWindow):
         preview_layout.addWidget(self.preview, 1)
         self.preview.zoom_changed.connect(self.update_zoom_controls)
         self.preview.detail_requested.connect(self.load_preview_detail)
+        self.preview.expand_requested.connect(self.toggle_preview)
         self.preview_label = label("", "muted")
         self.previous = button("上一页", lambda: self.change_page(-1))
         self.next_page = button("下一页", lambda: self.change_page(1))
@@ -668,9 +688,11 @@ class MainWindow(QMainWindow):
         self.details_split = QSplitter(Qt.Orientation.Vertical)
         self.details_split.setChildrenCollapsible(False)
         self.details_split.setHandleWidth(8)
-        self.form_panel = QWidget()
+        self.form_panel = QFrame(objectName="projectEditor")
         form_layout = QVBoxLayout(self.form_panel)
-        form_layout.setContentsMargins(0, 0, 0, 0)
+        form_layout.setContentsMargins(5, 5, 5, 5)
+        self.entry_hint = label("在这里填写项目信息，保存后完成新建。", "entryHint")
+        form_layout.addWidget(self.entry_hint)
         form_layout.addWidget(self.detail_tabs, 1)
         self.action_panel = QWidget()
         self.detail_actions = QHBoxLayout(self.action_panel)
@@ -706,7 +728,9 @@ class MainWindow(QMainWindow):
             "差旅行程：一个批次可有多个行程，在看板上方双击即可编辑名称和日期。\n\n"
             "4. 预览并导出：先保存修改，再检查材料并导出报销包。\n\n"
             "Ctrl+F 搜索 · Ctrl+单击多选 · Del 删除所选\n"
-            "拖到项目上可加入附件；拖回分类空白处可移出项目。"
+            "拖到项目上可加入附件；拖回分类空白处可移出项目。\n"
+            "双击原件预览可放大，按 Esc 返回。\n"
+            "删除历史批次：先选择批次，再点「更多 → 删除当前批次」。"
         ))
 
     def focus_search(self):
@@ -827,6 +851,36 @@ class MainWindow(QMainWindow):
                 continue
             self.reload_batches(saved.id)
             return
+
+    def delete_batch(self):
+        if self.snapshot is None:
+            return
+        snapshot = self.store.snapshot(self.batch_id)
+        batch = snapshot.batch
+        message = (
+            f"确认删除以下批次？\n{batch.date} · {batch.person} · {batch.unit}\n\n"
+            f"将删除 {len(snapshot.trips)} 个行程、{len(snapshot.expenses)} 个项目和 "
+            f"{len(snapshot.attachments)} 份附件记录，并清理本批次独占的附件副本。\n\n"
+            "此操作无法撤销。原始文件、已导出的报销包和其他批次不受影响。"
+        )
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "删除批次", message, parent=self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        confirm = dialog.addButton("删除批次", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() is not confirm:
+            return
+        try:
+            self.store.delete_batch(batch.id)
+        except (ValueError, OSError, DatabaseError) as error:
+            self.warn(error)
+            return
+        for item in snapshot.attachments:
+            self.ocr_jobs.pop(item.id, None)
+        self.reload_batches()
+        self.notify(f"已删除 {batch.person} · {batch.date} 批次。")
 
     def manage_trips(self, *, trip_id=None):
         if not self.need_batch():
@@ -1005,6 +1059,7 @@ class MainWindow(QMainWindow):
         self.progress_label.setToolTip("待整理附件：尚未归入项目或行程。待核对项目：保存后尚未确认，暂不计入合计。")
         self.export_button.setEnabled(bool(expenses or attachments))
         self.edit_batch_action.setEnabled(self.batch_id is not None)
+        self.delete_batch_action.setEnabled(self.batch_id is not None)
         self.trips_action.setEnabled(self.batch_id is not None)
         self.recognize_batch_action.setEnabled(bool(attachments))
         self.batch_picker.setEnabled(self.batch_id is not None)
@@ -1186,6 +1241,8 @@ class MainWindow(QMainWindow):
         self.new_expense_items = tuple(item.id for item in items)
         self.refresh_details(items[0].id if items else None)
         self.update_expense_actions()
+        self.expense_inputs[0].setFocus(Qt.FocusReason.OtherFocusReason)
+        self.expense_inputs[0].selectAll()
 
     def clear_new_expense(self):
         self.new_expense_draft = None
@@ -1321,6 +1378,7 @@ class MainWindow(QMainWindow):
                 self.store.delete_expense(expense.id)
             for material in materials:
                 self.store.remove_attachment(material.id)
+                self.ocr_jobs.pop(material.id, None)
         except (ValueError, OSError, KeyError) as error:
             self.warn(error)
         else:
@@ -1337,11 +1395,15 @@ class MainWindow(QMainWindow):
     def queue_ocr(self, item):
         if item.id in self.ocr_jobs:
             return
-        self.ocr_jobs.add(item.id)
+        token = object()
+        self.ocr_jobs[item.id] = token
         self.notify(f"识别队列中有 {len(self.ocr_jobs)} 份附件。")
 
         def complete(result):
-            self.ocr_jobs.discard(item.id)
+            # Deletion can allow SQLite to reuse an ID while an old job finishes.
+            if self.ocr_jobs.get(item.id) is not token:
+                return
+            self.ocr_jobs.pop(item.id)
             try:
                 self.store.update_attachment(item.id, recognition=result)
             except (ValueError, KeyError):
@@ -1396,6 +1458,11 @@ class MainWindow(QMainWindow):
         self.detail_title.setText("报销详情")
         self.detail_status.clear()
         draft = self.new_expense_draft
+        self.form_panel.setProperty("creating", draft is not None)
+        self.form_panel.style().unpolish(self.form_panel)
+        self.form_panel.style().polish(self.form_panel)
+        self.form_panel.update()
+        self.entry_hint.setVisible(draft is not None)
         if self.snapshot is None or (self.selected is None and draft is None):
             self.preview_panel.setVisible(False)
             self.detail_tabs.setTabVisible(0, True)
@@ -1651,7 +1718,7 @@ class MainWindow(QMainWindow):
         if new:
             self.detail_actions.addWidget(button("取消新建", self.cancel_new_expense))
         self.detail_actions.addStretch(1)
-        save_pending = button("保存待核对", lambda: save("pending"))
+        save_pending = button("保存待核对", lambda: save("pending"), large=True)
         save_pending.setToolTip("保存项目和附件的修改，待确认后再计入金额。")
         self.detail_actions.addWidget(save_pending)
         include = button("确认并计入", lambda: save("included"), True)
@@ -1866,11 +1933,13 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(dialog)
         layout.addWidget(self.preview_panel)
         self.preview_expand.setText("返回工作台")
+        self.preview.setToolTip("双击预览或按 Esc 返回工作台")
 
         def restore_preview():
             self.details_split.insertWidget(1, self.preview_panel)
             self.details_split.setSizes(sizes)
             self.preview_expand.setText("放大查看")
+            self.preview.setToolTip("双击预览放大查看")
             self.preview_dialog = None
             dialog.deleteLater()
 

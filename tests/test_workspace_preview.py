@@ -54,16 +54,23 @@ def test_preview_zoom_scroll_and_popup_restore(qt, workspace, tmp_path, suffix):
     window.zoom_fit.click()
     assert window.preview.zoom_ratio() == initial_ratio
 
-    window.preview_expand.click()
+    QTest.mouseDClick(window.preview.image, Qt.MouseButton.LeftButton)
     dialog = window.preview_dialog
     assert dialog.windowTitle() == f"查看附件 · {source.name}"
     assert dialog.isVisible()
     assert window.preview_panel.parentWidget() is dialog
-    window.preview_expand.click()
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
     assert window.preview_dialog is None
     assert window.details_split.widget(1) is window.preview_panel
     assert window.preview_panel.isVisible()
     assert window.preview_expand.text() == "放大查看"
+    window.preview_expand.click()
+    assert window.preview_dialog is not None
+    QTest.mouseDClick(window.preview.image, Qt.MouseButton.LeftButton)
+    assert window.preview_dialog is None
+    window.preview.message("没有预览")
+    QTest.mouseDClick(window.preview.image, Qt.MouseButton.LeftButton)
+    assert window.preview_dialog is None
 
 
 def test_same_lane_drop_preserves_trip_and_cross_lane_clears_it(workspace, tmp_path):
