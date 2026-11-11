@@ -12,12 +12,9 @@ def resources():
     return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
 
-def sample_roots():
-    executable = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
-    project = next((parent for parent in executable.parents if parent.name == "reimbursement-tool"), None)
-    if project is None or not (project.parent / "报销材料整理建议及参考模板").is_dir():
-        return ()
-    return tuple(path for path in project.parent.iterdir() if path.is_dir() and path != project)
+def protected_material_roots() -> tuple[Path, ...]:
+    root = os.environ.get("LAB_REIMBURSEMENT_MATERIALS_DIR")
+    return (Path(root).resolve(),) if root else ()
 
 
 def main():
@@ -63,7 +60,7 @@ def main():
     try:
         store = Store(data_dir)
         try:
-            window = MainWindow(store, model_dir, sample_roots())
+            window = MainWindow(store, model_dir, protected_material_roots())
             window.show()
             return app.exec()
         finally:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import date as calendar_date
 import hashlib
@@ -10,7 +10,9 @@ import sqlite3
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from .models import Attachment, Batch, CATEGORIES, Expense, Snapshot, STATUSES, Trip
+from .models import (
+    AMOUNT_MODES, ATTACHMENT_ROLES, MAX_CENTS, Attachment, Batch, CATEGORIES, Expense, Snapshot, STATUSES, Trip, voucher_total_cents,
+)
 
 
 _SCHEMA = """
@@ -37,7 +39,8 @@ CREATE TABLE IF NOT EXISTS expenses (
     status TEXT NOT NULL,
     trip_id INTEGER REFERENCES trips(id),
     kind TEXT NOT NULL,
-    notes TEXT NOT NULL
+    notes TEXT NOT NULL,
+    amount_mode TEXT NOT NULL DEFAULT 'legacy'
 );
 CREATE TABLE IF NOT EXISTS attachments (
     id INTEGER PRIMARY KEY,
@@ -52,6 +55,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     invoice_number TEXT NOT NULL DEFAULT '',
     recognition TEXT,
     trip_id INTEGER REFERENCES trips(id),
+    amount_role TEXT NOT NULL DEFAULT 'auto',
     UNIQUE (batch_id, sha256)
 );
 CREATE INDEX IF NOT EXISTS trips_batch ON trips(batch_id);
@@ -62,15 +66,16 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-PRAGMA user_version = 1;
+PRAGMA user_version = 3;
 """
 
 _SUFFIXES = {".pdf", ".jpg", ".jpeg", ".png"}
 _TABLE_LABELS = {"batches": "批次", "trips": "行程", "expenses": "费用", "attachments": "凭证"}
-_EXPENSE_FIELDS = {"category", "title", "date", "amount_cents", "status", "trip_id", "kind", "notes"}
+_EXPENSE_FIELDS = {"category", "title", "date", "amount_cents", "status", "trip_id", "kind", "notes", "amount_mode"}
 _ATTACHMENT_FIELDS = {
-    "category", "expense_id", "trip_id", "kind", "amount_cents", "invoice_number", "recognition",
+    "category", "expense_id", "trip_id", "kind", "amount_cents", "invoice_number", "recognition", "amount_role",
 }
+_VOUCHER_FIELDS = {"kind", "amount_cents", "invoice_number", "amount_role"}
 
 
 def _text(value: str, label: str, *, required: bool = False) -> str:
@@ -102,7 +107,7 @@ def _category(category: str) -> str:
 
 
 def _cents(value: int | None) -> int | None:
-    if value is not None and (type(value) is not int or not 0 <= value <= 9_999_999_999):
+    if value is not None and (type(value) is not int or not 0 <= value <= MAX_CENTS):
         raise ValueError("金额应为 0 到 99999999.99 元，最多保留两位小数")
     return value
 
@@ -132,8 +137,17 @@ class Store:
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 self._db.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + "\nCOMMIT;")
-            elif version != 1:
+            elif version == 1:
+                with self._transaction():
+                    if self._db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                        self._db.execute("ALTER TABLE expenses ADD COLUMN amount_mode TEXT NOT NULL DEFAULT 'legacy'")
+                        self._db.execute("PRAGMA user_version = 2")
+            elif version not in (2, 3):
                 raise ValueError("此台账由更新版本创建，请升级工具后再打开")
+            with self._transaction():
+                if self._db.execute("PRAGMA user_version").fetchone()[0] == 2:
+                    self._db.execute("ALTER TABLE attachments ADD COLUMN amount_role TEXT NOT NULL DEFAULT 'auto'")
+                    self._db.execute("PRAGMA user_version = 3")
         except BaseException:
             self._db.close()
             raise
@@ -143,6 +157,10 @@ class Store:
 
     @contextmanager
     def _transaction(self, *, write: bool = True) -> Iterator[None]:
+        if self._db.in_transaction:
+            # Composite writes own the outer transaction and propagate failures.
+            yield
+            return
         with self._db:
             self._db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield
@@ -239,12 +257,16 @@ class Store:
         category = _category(values["category"])
         status = values["status"]
         if status not in STATUSES:
-            raise ValueError("请选择待核对、已计入或仅归档")
+            raise ValueError("请选择待核对、已计入或仅附材料（不计金额）")
+        if values["amount_mode"] not in AMOUNT_MODES:
+            raise ValueError("请选择按凭证合计或手动申报")
         included = status == "included"
-        title = _text(values["title"], "费用事项", required=included)
-        date = _date(values["date"], "费用日期", required=included)
+        title = _text(values["title"], "项目名称", required=included)
+        date = _date(values["date"], "发生日期", required=included)
         amount_cents = _cents(values["amount_cents"])
         if included and amount_cents is None:
+            if values["amount_mode"] == "vouchers":
+                raise ValueError("暂不能按凭证合计，请核对凭证类型、号码和金额，或填写手动申报金额")
             raise ValueError("计入前请填写申报金额")
         self._validate_trip(batch_id, category, values["trip_id"])
         return {
@@ -269,6 +291,7 @@ class Store:
         trip_id: int | None = None,
         kind: str = "",
         notes: str = "",
+        amount_mode: str = "manual",
     ) -> Expense:
         with self._transaction():
             self._row("batches", batch_id)
@@ -276,15 +299,18 @@ class Store:
                 "category": category,
                 "title": title,
                 "date": date,
-                "amount_cents": amount_cents,
+                "amount_cents": None if amount_mode == "vouchers" else amount_cents,
                 "status": status,
                 "trip_id": trip_id,
                 "kind": kind,
                 "notes": notes,
+                "amount_mode": amount_mode,
             })
             cursor = self._db.execute(
-                """INSERT INTO expenses (batch_id, category, title, date, amount_cents, status, trip_id, kind, notes)
-                   VALUES (:batch_id, :category, :title, :date, :amount_cents, :status, :trip_id, :kind, :notes)""",
+                """INSERT INTO expenses (batch_id, category, title, date, amount_cents, status, trip_id,
+                                         kind, notes, amount_mode)
+                   VALUES (:batch_id, :category, :title, :date, :amount_cents, :status, :trip_id,
+                           :kind, :notes, :amount_mode)""",
                 {"batch_id": batch_id, **values},
             )
             return Expense(**dict(self._row("expenses", cursor.lastrowid)))
@@ -295,6 +321,10 @@ class Store:
         with self._transaction():
             row = self._row("expenses", id)
             values = {key: fields.get(key, row[key]) for key in _EXPENSE_FIELDS}
+            if "amount_cents" in fields and "amount_mode" not in fields and fields["amount_cents"] != row["amount_cents"]:
+                values["amount_mode"] = "manual"
+            if values["amount_mode"] == "vouchers":
+                values["amount_cents"] = self._expense_voucher_total(id)
             if values["category"] != "差旅" and "trip_id" not in fields:
                 values["trip_id"] = None
             if (
@@ -307,7 +337,7 @@ class Store:
             self._db.execute(
                 """UPDATE expenses SET category = :category, title = :title, date = :date,
                    amount_cents = :amount_cents, status = :status, trip_id = :trip_id,
-                   kind = :kind, notes = :notes WHERE id = :id""",
+                   kind = :kind, notes = :notes, amount_mode = :amount_mode WHERE id = :id""",
                 {"id": id, **values},
             )
             if values["category"] != row["category"]:
@@ -320,6 +350,95 @@ class Store:
         with self._transaction():
             self._row("expenses", id)
             self._db.execute("DELETE FROM expenses WHERE id = ?", (id,))
+
+    def _ungrouped_rows(self, batch_id: int, category: str, ids: Iterable[int]) -> list[sqlite3.Row]:
+        rows = [self._row("attachments", id) for id in dict.fromkeys(ids)]
+        if any(
+            row["batch_id"] != batch_id or row["category"] != category or row["expense_id"] is not None
+            for row in rows
+        ):
+            raise ValueError("请选择当前分类中尚未归到费用的材料")
+        return rows
+
+    def group_attachments(
+        self, batch_id: int, category: str, attachment_ids: list[int], expense_id: int | None = None,
+    ) -> Expense:
+        """Attach selected materials as one operation, creating a draft if needed."""
+        with self._transaction():
+            rows = self._ungrouped_rows(batch_id, category, attachment_ids)
+            if not rows:
+                raise ValueError("请选择当前分类中尚未归到费用的材料")
+            if expense_id is None:
+                trip_ids = {row["trip_id"] for row in rows if row["trip_id"] is not None}
+                trip_id = next(iter(trip_ids)) if len(trip_ids) == 1 else None
+                expense = self.create_expense(batch_id, category, trip_id=trip_id, amount_mode="vouchers")
+            else:
+                expense = Expense(**dict(self._row("expenses", expense_id)))
+                if expense.batch_id != batch_id or expense.category != category:
+                    raise ValueError("请选择当前分类中的费用")
+            self._promote_matching_legacy(expense.id)
+            for row in rows:
+                self._update_attachment(row["id"], reconcile=False, expense_id=expense.id, trip_id=None)
+            self._reconcile_expense_vouchers(expense.id)
+            return Expense(**dict(self._row("expenses", expense.id)))
+
+    def create_expense_with_vouchers(
+        self, batch_id: int, category: str, vouchers: dict[int, dict[str, Any]], **fields: Any,
+    ) -> Expense:
+        """Create, attach and save a new expense without leaving an intermediate draft."""
+        with self._transaction():
+            self._ungrouped_rows(batch_id, category, vouchers)
+            expense = self.create_expense(batch_id, category)
+            for id, values in vouchers.items():
+                voucher_fields = self._voucher_fields(values)
+                self._update_attachment(
+                    id, reconcile=False, expense_id=expense.id, trip_id=None, **voucher_fields,
+                )
+            fields.setdefault("amount_mode", "vouchers" if vouchers and fields.get("amount_cents") is None else "manual")
+            return self.update_expense(expense.id, **fields)
+
+    def save_expense_with_vouchers(
+        self, expense_id: int, vouchers: dict[int, dict[str, Any]], **fields: Any,
+    ) -> Expense:
+        """Save voucher fields and the expense together or roll back both."""
+        with self._transaction():
+            for id, values in vouchers.items():
+                if self._row("attachments", id)["expense_id"] != expense_id:
+                    raise ValueError("凭证已移出此费用，请重新核对")
+                self.update_attachment(id, **self._voucher_fields(values))
+            return self.update_expense(expense_id, **fields)
+
+    @staticmethod
+    def _voucher_fields(values: dict[str, Any]) -> dict[str, Any]:
+        fields = {key: value for key, value in values.items() if key != "trip_id"}
+        if fields.keys() - _VOUCHER_FIELDS:
+            raise ValueError("凭证修改包含未知字段")
+        return fields
+
+    def _expense_voucher_total(self, expense_id: int) -> int | None:
+        rows = self._db.execute(
+            "SELECT kind, amount_cents, invoice_number, amount_role FROM attachments WHERE expense_id = ?", (expense_id,),
+        )
+        return voucher_total_cents(dict(row) for row in rows)
+
+    def _promote_matching_legacy(self, *expense_ids: int | None) -> None:
+        for expense_id in dict.fromkeys(expense_ids):
+            if expense_id is None:
+                continue
+            expense = self._row("expenses", expense_id)
+            if expense["amount_mode"] != "legacy" or expense["amount_cents"] is None:
+                continue
+            if expense["amount_cents"] == self._expense_voucher_total(expense_id):
+                self._db.execute("UPDATE expenses SET amount_mode = 'vouchers' WHERE id = ?", (expense_id,))
+
+    def _reconcile_expense_vouchers(self, *expense_ids: int | None) -> None:
+        for expense_id in dict.fromkeys(expense_ids):
+            if expense_id is None:
+                continue
+            expense = self._row("expenses", expense_id)
+            cents = self._expense_voucher_total(expense_id) if expense["amount_mode"] == "vouchers" else expense["amount_cents"]
+            status = "pending" if expense["status"] == "included" else expense["status"]
+            self._db.execute("UPDATE expenses SET amount_cents = ?, status = ? WHERE id = ?", (cents, status, expense_id))
 
     def _attachment_category(
         self, batch_id: int, category: str, expense_id: int | None, trip_id: int | None,
@@ -370,11 +489,13 @@ class Store:
                 blob_path = self._files / blob_name
                 if not blob_path.is_file():
                     staged.replace(blob_path)
+                self._promote_matching_legacy(expense_id)
                 cursor = self._db.execute(
                     """INSERT INTO attachments (batch_id, category, expense_id, original_name, sha256, blob_name)
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     (batch_id, category, expense_id, source.name, sha256, blob_name),
                 )
+                self._reconcile_expense_vouchers(expense_id)
                 return self._attachment(self._row("attachments", cursor.lastrowid)), True
         except OSError as error:
             raise ValueError(f"无法导入「{source.name}」。请检查文件可读且本地存储空间充足。") from error
@@ -384,6 +505,9 @@ class Store:
                     staged.unlink(missing_ok=True)
 
     def update_attachment(self, id: int, **fields: Any) -> Attachment:
+        return self._update_attachment(id, reconcile=True, **fields)
+
+    def _update_attachment(self, id: int, *, reconcile: bool, **fields: Any) -> Attachment:
         if fields.keys() - _ATTACHMENT_FIELDS:
             raise ValueError("凭证修改包含未知字段")
         with self._transaction():
@@ -404,38 +528,31 @@ class Store:
             )
             values["kind"] = _text(values["kind"], "凭证类型")
             values["amount_cents"] = _cents(values["amount_cents"])
+            if values["amount_role"] not in ATTACHMENT_ROLES:
+                raise ValueError("请选择自动判断金额或补充材料（不计金额）")
             values["invoice_number"] = "".join(_text(values["invoice_number"], "发票号码").split()).upper()
             if "recognition" in fields:
                 values["recognition"] = _recognition_json(values["recognition"])
+            expenses = (row["expense_id"], values["expense_id"])
+            changed_membership = expenses[0] != expenses[1]
+            if reconcile and changed_membership:
+                self._promote_matching_legacy(*expenses)
             self._db.execute(
                 """UPDATE attachments SET category = :category, expense_id = :expense_id, trip_id = :trip_id,
                    kind = :kind, amount_cents = :amount_cents, invoice_number = :invoice_number,
-                   recognition = :recognition WHERE id = :id""",
+                   recognition = :recognition, amount_role = :amount_role WHERE id = :id""",
                 {"id": id, **values},
             )
-            has_invoice = self._is_invoice(row) or self._is_invoice(values)
-            invoice_changed = any(values[key] != row[key] for key in ("kind", "invoice_number", "amount_cents", "expense_id"))
-            if has_invoice and invoice_changed:
-                self._unconfirm_expenses(row["expense_id"], values["expense_id"])
+            if reconcile and (changed_membership or any(values[key] != row[key] for key in _VOUCHER_FIELDS)):
+                self._reconcile_expense_vouchers(*expenses)
             return self._attachment(self._row("attachments", id))
-
-    @staticmethod
-    def _is_invoice(attachment: sqlite3.Row | dict[str, Any]) -> bool:
-        kind = attachment["kind"]
-        return ("发票" in kind and "核验" not in kind) or (not kind and bool(attachment["invoice_number"]))
-
-    def _unconfirm_expenses(self, *ids: int | None) -> None:
-        self._db.executemany(
-            "UPDATE expenses SET status = 'pending' WHERE id = ? AND status = 'included'",
-            ((id,) for id in set(ids) if id is not None),
-        )
 
     def remove_attachment(self, id: int) -> None:
         with self._transaction():
             row = self._row("attachments", id)
+            self._promote_matching_legacy(row["expense_id"])
             self._db.execute("DELETE FROM attachments WHERE id = ?", (id,))
-            if self._is_invoice(row):
-                self._unconfirm_expenses(row["expense_id"])
+            self._reconcile_expense_vouchers(row["expense_id"])
 
         # Only remove an app-owned blob after committing the row removal and
         # checking that a concurrent import or another batch does not use it.

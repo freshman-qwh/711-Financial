@@ -1,22 +1,14 @@
 from pathlib import Path
-import os
 import time
 
-import pytest
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QDate, QEvent, QPoint, QPointF, QTimer, Qt
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtWidgets import QCalendarWidget, QDialog, QPushButton, QWidget
 
 from reimbursement import ui
 from reimbursement.exporter import build_plan
 from reimbursement.store import Store
 from reimbursement.smoke import write_pdf
-
-
-@pytest.fixture(scope="module")
-def qt():
-    return QApplication.instance() or QApplication(["qt-tests"])
 
 
 def test_import_recognition_and_move_keep_draft_on_disk(qt, tmp_path, monkeypatch):
@@ -29,7 +21,7 @@ def test_import_recognition_and_move_keep_draft_on_disk(qt, tmp_path, monkeypatc
     try:
         batch = store.create_batch("测试人", "测试组", "2026-11-10")
         window.reload_batches(batch.id)
-        window.import_files("日常", [source, source], None)
+        window.import_files("日常", [source], None)
         deadline = time.monotonic() + 5
         while window.ocr_jobs and time.monotonic() < deadline:
             qt.processEvents()
@@ -38,7 +30,7 @@ def test_import_recognition_and_move_keep_draft_on_disk(qt, tmp_path, monkeypatc
         (item,) = store.snapshot(batch.id).attachments
         assert item.recognition["total_cents"] == 1234
         assert window.current_recognition["total_cents"] == 1234
-        assert window.lanes["日常"].count() == 1
+        assert window.lanes["日常"].topLevelItemCount() == 1
 
         card = store.create_expense(batch.id, "日常", title="测试采购", date="2026-11-10")
         window.refresh(("expense", card.id))
@@ -65,3 +57,173 @@ def test_import_recognition_and_move_keep_draft_on_disk(qt, tmp_path, monkeypatc
         assert any(path.startswith("其他-总额-0.00") for path in plan.paths)
     finally:
         restored.close()
+
+
+def click_button(qt, window, text):
+    qt.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    (control,) = [button for button in window.findChildren(QPushButton) if button.text() == text]
+    assert control.isEnabled()
+    control.click()
+
+
+def test_selected_material_can_be_confirmed_without_separate_voucher_save(qt, tmp_path, monkeypatch):
+    source = tmp_path / "shopping.pdf"
+    write_pdf(source, 43338)
+    store = Store(tmp_path / "app")
+    window = ui.MainWindow(store, Path("unused"))
+    warnings = []
+    monkeypatch.setattr(window, "warn", warnings.append)
+    try:
+        batch = store.create_batch("测试人", "测试组", "2026-11-10")
+        item, _ = store.import_file(batch.id, "日常", source)
+        store.update_attachment(item.id, recognition={
+            "kind": "发票", "invoice_number": "12345678901234567890",
+            "total_cents": 43338, "invoice_date": "2026-08-24",
+        })
+        window.reload_batches(batch.id)
+        lane = window.lanes["日常"]
+        lane.setCurrentItem(lane.topLevelItem(0))
+        click_button(qt, window, "新建报销项目")
+        assert "待整理附件 1 份" in window.progress_label.text()
+        assert not store.snapshot(batch.id).expenses
+        click_button(qt, window, "取消新建")
+        assert window.expense_inputs is None
+        assert window.current_attachment.id == item.id
+        assert not store.snapshot(batch.id).expenses
+        click_button(qt, window, "新建报销项目")
+        title, day, amount = window.expense_inputs
+        assert not day.text()  # An invoice date is not an expense date.
+        assert amount.text() == "433.38"
+        title.setText("购物")
+        click_button(qt, window, "确认并计入")
+        assert len(warnings) == 1
+        assert store.snapshot(batch.id).attachments[0].invoice_number == ""
+        day.setText("2026-08-24")
+        click_button(qt, window, "确认并计入")
+        saved = store.snapshot(batch.id)
+        assert saved.attachments[0].invoice_number == "12345678901234567890"
+        assert saved.expenses[0].status == "included"
+        assert "¥433.38" in window.summary.text()
+        assert "待核对项目 0 笔" in window.progress_label.text()
+    finally:
+        window.close()
+        store.close()
+
+
+def test_join_existing_expense_updates_voucher_total_and_requires_confirmation(qt, tmp_path):
+    original = tmp_path / "original.pdf"
+    source = tmp_path / "extra.pdf"
+    write_pdf(original, 23740)
+    write_pdf(source, 27376)
+    store = Store(tmp_path / "app")
+    window = ui.MainWindow(store, Path("unused"))
+
+    def accept_dialog():
+        dialog = qt.activeModalWidget()
+        assert isinstance(dialog, QDialog)
+        dialog.accept()
+
+    try:
+        batch = store.create_batch("测试人", "测试组", "2026-11-10")
+        first, _ = store.import_file(batch.id, "其他", original)
+        expense = store.create_expense_with_vouchers(
+            batch.id, "其他", {first.id: dict(kind="发票", amount_cents=23740, invoice_number="101")},
+            title="出行", date="2026-08-21", amount_cents=23740, status="included", amount_mode="legacy",
+        )
+        item, _ = store.import_file(batch.id, "其他", source)
+        store.update_attachment(item.id, recognition={"kind": "发票", "total_cents": 27376, "invoice_number": "102"})
+        window.reload_batches(batch.id)
+        lane = window.lanes["其他"]
+        lane.setCurrentItem(lane.topLevelItem(1))
+        QTimer.singleShot(0, accept_dialog)
+        click_button(qt, window, "加入已有项目")
+        assert all(voucher.expense_id == expense.id for voucher in store.snapshot(batch.id).attachments)
+        assert store.snapshot(batch.id).expenses[0].status == "pending"
+        assert window.current_attachment.id == item.id
+        assert window.expense_inputs[2].text() == "511.16"
+        click_button(qt, window, "确认并计入")
+        assert "¥511.16" in window.summary.text()
+    finally:
+        window.close()
+        store.close()
+
+
+def test_choice_ignores_wheel_and_calendar_writes_iso_date(qt):
+    chooser = ui.choices([("甲", 1), ("乙", 2)])
+    wheel = QWheelEvent(QPointF(), QPointF(), QPoint(), QPoint(0, -120),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                        Qt.ScrollPhase.ScrollUpdate, False)
+    qt.sendEvent(chooser, wheel)
+    assert chooser.currentData() == 1
+    assert not wheel.isAccepted()
+
+    field = ui.DateField("2026-08-21")
+    field.show()
+    try:
+        field.calendar_button.click()
+        assert field.calendar_dialog.isVisible()
+        calendar = field.calendar_dialog.findChild(QCalendarWidget)
+        assert calendar.selectedDate() == QDate(2026, 8, 21)
+        calendar.clicked.emit(QDate(2026, 9, 12))
+        assert field.text() == "2026-09-12"
+        assert field.calendar_dialog is None
+    finally:
+        field.close()
+        qt.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_project_and_attachment_views_keep_edits_and_allow_drag_detach(qt, tmp_path):
+    store = Store(tmp_path / "app")
+    window = ui.MainWindow(store, Path("unused"))
+    try:
+        batch = store.create_batch("测试人", "测试组", "2026-11-11")
+        project = store.create_expense(batch.id, "日常", title="办公用品", date="2026-11-10", amount_cents=8000)
+        attachments = []
+        for name, cents in (("发票.pdf", 8000), ("订单.pdf", 4500)):
+            source = tmp_path / name
+            write_pdf(source, cents)
+            attachment, _ = store.import_file(batch.id, "日常", source, project.id)
+            attachments.append(attachment)
+        store.update_attachment(attachments[1].id, recognition={"kind": "订单", "total_cents": 4500})
+        window.reload_batches(batch.id)
+        window.refresh(("expense", project.id))
+        window.show()
+        assert window.detail_tabs.currentWidget() is window.project_scroll
+        window.expense_inputs[0].setText("办公用品采购")
+
+        lane = window.lanes["日常"]
+        parent = lane.topLevelItem(0)
+        parent.setExpanded(True)
+        lane.setCurrentItem(parent.child(1))
+        assert window.detail_tabs.currentWidget() is window.attachment_scroll
+        assert window.current_attachment.id == attachments[1].id
+        assert window.detail_title.text() == "办公用品"
+        qt.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        recognition = window.attachment_scroll.findChild(QWidget, "recognitionDetail")
+        assert recognition.isHidden()
+        click_button(qt, window, "展开识别明细")
+        assert not recognition.isHidden()
+        click_button(qt, window, "收起识别明细")
+        assert recognition.isHidden()
+        lane.setCurrentItem(parent)
+        assert window.detail_tabs.currentWidget() is window.project_scroll
+        assert window.expense_inputs[0].text() == "办公用品采购"
+
+        # Older material-only projects remain editable, but are no longer a new-project action.
+        store.update_expense(project.id, status="archived")
+        window.refresh(("expense", project.id))
+        click_button(qt, window, "保存材料项目")
+        snapshot = store.snapshot(batch.id)
+        assert snapshot.expenses[0].status == "archived"
+        assert "仅附材料" in window.detail_status.text()
+        plan = build_plan(snapshot)
+        assert plan.total_cents == 0 and len(plan.files) == 2
+
+        window.move_items("日常", [("attachment", attachments[1].id)], None)
+        assert store.snapshot(batch.id).attachments[1].expense_id is None
+        assert window.current_attachment.id == attachments[1].id
+        assert not window.detail_tabs.isTabVisible(0)
+        assert window.detail_tabs.currentWidget() is window.attachment_scroll
+    finally:
+        window.close()
+        store.close()

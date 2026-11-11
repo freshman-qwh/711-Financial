@@ -13,7 +13,7 @@ from pathlib import Path
 import xlsxwriter
 from pypdf import PdfReader, PdfWriter
 
-from .models import CATEGORIES, STATUS_LABELS, Attachment, Expense, Snapshot, money
+from .models import CATEGORIES, STATUS_LABELS, Attachment, Expense, Snapshot, money, voucher_total_cents
 
 
 WORKBOOK_NAME = "报销汇总.xlsx"
@@ -34,16 +34,30 @@ class ExportFile:
 
 
 @dataclass(frozen=True, slots=True)
+class ExportIssue:
+    message: str
+    blocking: bool
+    target: tuple[str, int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ExportPlan:
     root_name: str
     total_cents: int
-    errors: tuple[str, ...]
-    warnings: tuple[str, ...]
+    issues: tuple[ExportIssue, ...]
     snapshot: Snapshot
     files: tuple[ExportFile, ...]
     folders: tuple[str, ...]
     category_totals: tuple[tuple[str, int], ...]
     trip_totals: tuple[tuple[int, str, int], ...]
+
+    @property
+    def errors(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(issue.message for issue in self.issues if issue.blocking))
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(issue.message for issue in self.issues if not issue.blocking))
 
     @property
     def paths(self) -> tuple[str, ...]:
@@ -103,24 +117,25 @@ def _pdf_page_count(path: Path) -> int:
 
 
 def _taxi_pair(
-    expense: Expense, attachments: list[Attachment], warnings: list[str]
+    expense: Expense, attachments: list[Attachment], issues: list[ExportIssue]
 ) -> tuple[Attachment, ...]:
     if expense.kind != "打车" or expense.status != "included":
         return ()
+    target = ("expense", expense.id)
     invoices = [item for item in attachments if item.kind == "发票"]
     itineraries = [item for item in attachments if item.kind == "行程单"]
     if len(invoices) != 1 or len(itineraries) != 1:
-        warnings.append(f"「{expense.title}」需要各一份发票和行程单，现按分开方式导出。")
+        issues.append(ExportIssue(f"「{expense.title}」需要各一份发票和行程单，现按分开方式导出。", False, target))
         return ()
     pair = (invoices[0], itineraries[0])
     if any(_source_suffix(item) != ".pdf" for item in pair):
-        warnings.append(f"「{expense.title}」的发票或行程单为图片，现按分开方式导出。")
+        issues.append(ExportIssue(f"「{expense.title}」的发票或行程单为图片，现按分开方式导出。", False, target))
         return ()
     try:
         for item in pair:
             _pdf_page_count(item.path)
     except Exception:
-        warnings.append(f"「{expense.title}」有加密或无法读取的 PDF，现按分开方式导出。")
+        issues.append(ExportIssue(f"「{expense.title}」有加密或无法读取的 PDF，现按分开方式导出。", False, target))
         return ()
     return pair
 
@@ -132,12 +147,18 @@ def build_plan(
     receipt_threshold_cents: int | None = None,
 ) -> ExportPlan:
     batch = snapshot.batch
-    errors: list[str] = []
-    warnings: list[str] = []
+    issues: list[ExportIssue] = []
+
+    def block(message, target=None):
+        issues.append(ExportIssue(message, True, target))
+
+    def warn(message, target):
+        issues.append(ExportIssue(message, False, target))
+
     if not batch.person.strip() or not batch.unit.strip() or not _date_is_valid(batch.date):
-        errors.append("请填写报销人、单位和有效的提交日期。")
+        block("请填写报销人、单位和有效的提交日期。", ("batch", batch.id))
     if not snapshot.expenses and not snapshot.attachments:
-        errors.append("当前批次还没有费用或材料。")
+        block("当前批次还没有报销项目或附件。")
 
     trips = {trip.id: trip for trip in snapshot.trips}
     expenses = {expense.id: expense for expense in snapshot.expenses}
@@ -145,53 +166,57 @@ def build_plan(
     trip_amounts: Counter[int] = Counter()
     used_trip_ids: set[int] = set()
     for expense in snapshot.expenses:
+        target = ("expense", expense.id)
+        title = expense.title or "未命名项目"
         if expense.category not in CATEGORIES or expense.status not in STATUS_LABELS:
-            errors.append(f"「{expense.title}」的分类或计入状态无效。")
+            block(f"「{title}」的分类或计入状态无效。", target)
             continue
         if not expense.title.strip():
-            errors.append("请填写每笔费用的事项名称。")
+            block("请填写项目名称。", target)
         if expense.status == "pending":
-            errors.append(f"「{expense.title}」仍待核对，请确认计入或选择仅归档。")
+            block(f"「{title}」仍待核对，请核对后点击「确认并计入」。补充文件请作为项目或行程的附件。", target)
         if expense.status == "included":
             if not _date_is_valid(expense.date) or expense.amount_cents is None:
-                errors.append(f"「{expense.title}」缺少有效的费用日期或申报金额。")
+                block(f"「{title}」缺少有效的发生日期或申报金额。", target)
             if expense.amount_cents is not None:
                 category_amounts[expense.category] += expense.amount_cents
         if expense.category == "差旅":
             if expense.trip_id not in trips:
-                errors.append(f"「{expense.title}」尚未分配差旅行程。")
+                block(f"「{title}」尚未分配差旅行程。", target)
                 continue
             trip = trips[expense.trip_id]
             used_trip_ids.add(trip.id)
             if expense.status == "included" and expense.amount_cents is not None:
                 trip_amounts[trip.id] += expense.amount_cents
             if _date_is_valid(expense.date) and not trip.start_date <= expense.date <= trip.end_date:
-                warnings.append(f"「{expense.title}」的费用日期超出行程起止日期，请核对。")
+                warn(f"「{title}」的发生日期 {expense.date} 超出行程「{trip.name}」（{trip.start_date} 至 {trip.end_date}），可编辑行程日期或核对项目日期。", target)
 
     attached: dict[int, list[Attachment]] = defaultdict(list)
     trip_materials: list[Attachment] = []
     invoice_expenses: dict[str, int] = {}
     for item in snapshot.attachments:
+        target = ("attachment", item.id)
         if not item.path.is_file():
-            errors.append(f"找不到「{item.original_name}」的工作副本，请重新导入。")
+            block(f"找不到「{item.original_name}」的工作副本，请重新导入。", target)
         if _source_suffix(item) not in ALLOWED_SUFFIXES:
-            errors.append(f"「{item.original_name}」的文件格式不受支持。")
+            block(f"「{item.original_name}」的文件格式不受支持。", target)
         expense = expenses.get(item.expense_id)
         if expense is None:
             if item.expense_id is None and item.trip_id in trips and item.category == "差旅":
                 trip_materials.append(item)
                 used_trip_ids.add(item.trip_id)
             else:
-                errors.append(f"「{item.original_name}」尚未归到费用或差旅行程。")
+                block(f"「{item.original_name}」尚未归到报销项目或差旅行程。", target)
             continue
         attached[expense.id].append(item)
-        if item.kind == "发票" and expense.status == "included":
+        if item.kind == "发票" and item.amount_role != "supporting" and expense.status == "included":
             key = _invoice_key(item.invoice_number)
             if key:
                 first = invoice_expenses.setdefault(key, expense.id)
                 if first != expense.id:
-                    errors.append(
-                        f"「{expenses[first].title}」和「{expense.title}」引用同一张发票，请核对计入金额。"
+                    block(
+                        f"「{expenses[first].title}」和「{expense.title}」引用同一张发票，请核对计入金额。",
+                        target,
                     )
 
     category_totals = tuple((key, category_amounts[key]) for key in CATEGORIES)
@@ -212,7 +237,7 @@ def build_plan(
             or not _date_is_valid(trip.end_date)
             or trip.start_date > trip.end_date
         ):
-            errors.append(f"行程「{trip.name}」的名称或起止日期无效。")
+            block(f"行程「{trip.name}」的名称或起止日期无效。", ("trip", trip.id))
         name = _clean_name(trip.name, "行程", 36)
         start = _date_in_filename(trip.start_date)
         end = _date_in_filename(trip.end_date)
@@ -232,9 +257,18 @@ def build_plan(
     for expense in sorted(snapshot.expenses, key=lambda row: (row.date, row.id)):
         if expense.category not in category_folders:
             continue
+        target = ("expense", expense.id)
         group = sorted(attached[expense.id], key=lambda row: row.id)
         if not group and expense.status == "included":
-            warnings.append(f"「{expense.title}」尚未关联凭证，请核对是否需要补件。")
+            warn(f"「{expense.title}」还没有附件，请核对是否需要补件。", target)
+        if expense.status == "included" and expense.amount_mode == "legacy" and expense.amount_cents is not None:
+            voucher_total = voucher_total_cents(group, min_items=2)
+            if voucher_total is not None and voucher_total != expense.amount_cents:
+                warn(
+                    f"「{expense.title}」的申报金额 ¥{money(expense.amount_cents)} 与附件合计 "
+                    f"¥{money(voucher_total)} 不一致，请定位后核对。",
+                    target,
+                )
         if receipt_threshold_cents is not None and not any(
             item.kind == "发票核验" for item in group
         ):
@@ -245,7 +279,7 @@ def build_plan(
                 for item in group
             )
             if has_large_invoice and expense.status == "included":
-                warnings.append(f"「{expense.title}」的发票金额超过提示门槛，请核对是否需要补充发票核验。")
+                warn(f"「{expense.title}」的发票金额超过提示门槛，请核对是否需要补充发票核验。", target)
         folder = category_folders[expense.category]
         if expense.category == "差旅" and expense.trip_id in trip_folders:
             folder += f"/{trip_folders[expense.trip_id]}"
@@ -255,7 +289,7 @@ def build_plan(
             if number:
                 title = title.replace(number, "")
         prefix = f"{folder}/{_date_in_filename(expense.date)}-{_clean_name(title, '费用', 38)}"
-        pair = _taxi_pair(expense, group, warnings) if merge_taxi else ()
+        pair = _taxi_pair(expense, group, issues) if merge_taxi else ()
         if pair:
             label = "发票及行程单"
             name = _unique_path(f"{prefix}-{label}-{money(expense.amount_cents)}.pdf", used_paths)
@@ -289,8 +323,7 @@ def build_plan(
     return ExportPlan(
         root_name,
         total,
-        tuple(dict.fromkeys(errors)),
-        tuple(dict.fromkeys(warnings)),
+        tuple(dict.fromkeys(issues)),
         snapshot,
         tuple(files),
         tuple(folders),
@@ -359,17 +392,20 @@ def _write_workbook(plan: ExportPlan, path: Path) -> None:
                 formula = f"=ROUND(SUMIF('费用明细'!J2:J{end},{trip_id},'费用明细'!H2:H{end}),2)"
                 summary.write_formula(row, 1, formula, amount, cents / 100)
 
-        files.write_row(0, 0, ["费用编号", "分类", "行程", "凭证类型", "凭证金额", "导出相对路径"], header)
+        files.write_row(0, 0, ["费用编号", "分类", "行程", "凭证类型", "凭证金额", "导出相对路径", "金额说明"], header)
         files.set_column("A:B", 13)
         files.set_column("C:C", 43)
         files.set_column("D:E", 17)
         files.set_column("F:F", 92)
+        files.set_column("G:G", 35)
         files.freeze_panes(1, 0)
         for row, item in enumerate(plan.files, start=1):
             files.write_row(row, 0, [item.expense_id, item.category, trip_names.get(item.trip_id, ""), item.label])
             if item.amount_cents is not None:
                 files.write_number(row, 4, item.amount_cents / 100, amount)
             files.write_string(row, 5, item.relative_path)
+            supplemental = item.expense_id is None or all(a.amount_role == "supporting" for a in item.attachments)
+            files.write_string(row, 6, "补充材料，不计金额" if supplemental else "金额以费用明细的计入金额为准")
 
 
 def _verify_content(path: Path, attachment: Attachment) -> None:

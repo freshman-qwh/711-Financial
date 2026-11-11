@@ -130,9 +130,18 @@ def test_duplicate_invoice_blocks_only_when_both_expenses_are_included(tmp_path,
         attachments=(*taxi_batch.attachments, duplicate),
     )
     blocked = exporter.build_plan(snapshot)
-    assert any("同一张发票" in error for error in blocked.errors)
+    issue = next(issue for issue in blocked.issues if "同一张发票" in issue.message)
+    assert issue.blocking
+    assert issue.target == ("attachment", duplicate.id)
     with pytest.raises(ValueError, match="预检"):
         exporter.export_plan(blocked, tmp_path)
+
+    pending = exporter.build_plan(replace(snapshot, expenses=(
+        taxi_batch.expenses[0], replace(second, status="pending"),
+    )))
+    assert pending.errors == (
+        "「同日另一笔」仍待核对，请核对后点击「确认并计入」。补充文件请作为项目或行程的附件。",
+    )
 
     archived = exporter.build_plan(replace(snapshot, expenses=(
         taxi_batch.expenses[0], replace(second, date="", status="archived"),
@@ -140,7 +149,55 @@ def test_duplicate_invoice_blocks_only_when_both_expenses_are_included(tmp_path,
     assert not archived.errors
     assert archived.total_cents == 24758
     exported = exporter.export_plan(archived, tmp_path)
-    assert workbook_values(exported / "报销汇总.xlsx", 2, "H3")[1] == "0.0"
+    workbook = exported / "报销汇总.xlsx"
+    assert workbook_values(workbook, 2, "G3")[1] == "仅附材料"
+    assert workbook_values(workbook, 2, "H3")[1] == "0.0"
+    archived_file = next(item for item in archived.files if item.expense_id == second.id)
+    assert (exported / archived_file.relative_path).read_bytes() == document.read_bytes()
+
+
+def test_preflight_keeps_individual_targets_for_same_named_materials(taxi_batch):
+    first, second = taxi_batch.attachments
+    snapshot = replace(taxi_batch, attachments=(
+        replace(first, expense_id=None),
+        replace(second, expense_id=None, original_name=first.original_name),
+    ))
+
+    plan = exporter.build_plan(snapshot)
+
+    message = f"「{first.original_name}」尚未归到报销项目或差旅行程。"
+    assert plan.errors == (message,)
+    assert [issue.target for issue in plan.issues if issue.message == message] == [
+        ("attachment", first.id),
+        ("attachment", second.id),
+    ]
+    assert any(not issue.blocking and issue.target == ("expense", taxi_batch.expenses[0].id)
+               for issue in plan.issues)
+
+
+def test_preflight_flags_existing_multi_invoice_underclaim_without_changing_claim(tmp_path, taxi_batch):
+    original = taxi_batch.expenses[0]
+    extra_file = tmp_path / "另一张发票.pdf"
+    make_pdf(extra_file, (610,))
+    extra = attachment(extra_file, 3, original.id, "发票", amount_cents=3100, invoice_number="000002")
+    snapshot = replace(taxi_batch, attachments=(*taxi_batch.attachments, extra))
+
+    plan = exporter.build_plan(snapshot)
+
+    assert not plan.errors
+    assert plan.total_cents == 24758
+    assert len(plan.issues) == 1
+    issue = plan.issues[0]
+    assert issue.target == ("expense", original.id)
+    assert not issue.blocking
+    assert "¥247.58" in issue.message
+    assert "¥278.58" in issue.message
+
+    explicit_manual = replace(snapshot, expenses=(replace(original, amount_mode="manual"),))
+    plan = exporter.build_plan(explicit_manual)
+
+    assert not plan.issues
+    assert plan.total_cents == 24758
 
 
 def test_separate_same_day_same_amount_and_safe_filenames_zip(tmp_path, taxi_batch):

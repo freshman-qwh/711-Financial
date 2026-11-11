@@ -10,19 +10,22 @@ from decimal import Decimal
 from functools import lru_cache
 from hashlib import file_digest
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 from unicodedata import normalize
 
 if TYPE_CHECKING:
     from PIL.Image import Image
+    from pypdfium2 import PdfPage, PdfTextPage
     from rapidocr import RapidOCR
 
 
 class Evidence(TypedDict):
     page: int
     text: str
+    source: NotRequired[str]
 
 
 class Recognition(TypedDict):
@@ -50,6 +53,7 @@ _REC_EMBEDDED_KEYS_SHA256 = "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0
 MAX_OCR_PDF_PAGES = 30
 MAX_IMAGE_PIXELS = 40_000_000
 PREVIEW_MAX_SIDE = 1900
+PREVIEW_MAX_ZOOM_SIDE = 3800
 OCR_MAX_SIDE = 2800
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 _PDF_LOCK = Lock()  # PDFium calls must be serialized across all documents.
@@ -64,10 +68,15 @@ _DATE = (
     r"[ \t]*(?:月|[-./])[ \t]*(?P<day>[0-9]{1,2})[ \t]*日?"
     r"|(?P<compact_month>[0-9]{2})(?P<compact_day>[0-9]{2}))(?![0-9])"
 )
+_INVOICE_LABELS = {
+    "invoice_number": ("发票号码", "发票编号", "发票号"),
+    "invoice_date": ("开票日期", "开具日期", "开票时间", "开具时间"),
+}
+_INVOICE_NUMBER = r"((?:[0-9][ \t]?){8,30})(?![0-9])"
 _DATE_FIELDS = {
     "expense_date": r"行程起止日期|行程开始日期|行程日期|乘车日期|乘车时间|上车时间|出行日期|出行时间|"
     r"用车时间|发车时间|通行日期|通行时间|订单时间|下单时间|成交时间|入住日期|入住时间|交易日期|交易时间|费用日期",
-    "invoice_date": r"开票日期|开具日期|开票时间|开具时间",
+    "invoice_date": "|".join(_INVOICE_LABELS["invoice_date"]),
     "payment_date": r"支付日期|付款日期|支付时间|付款时间",
 }
 _MONEY_FIELDS = {
@@ -107,6 +116,9 @@ _TITLE_PATTERNS = (
     ("过路费", r"通行费|过路费|通行时间"),
 )
 
+type PageValue = tuple[str, str | int, Evidence]
+type PageBounds = tuple[float, float, float, float]
+
 
 def _read_image(path: Path, max_side: int) -> Image:
     from PIL import Image, ImageOps
@@ -126,23 +138,64 @@ def _read_image(path: Path, max_side: int) -> Image:
         return image.convert("RGB")
 
 
-def _read_pdf_page(path: Path, page: int, max_side: int, *, read_text: bool) -> tuple[str, Image | None, int]:
+def _render_pdf_image(
+    page: PdfPage,
+    max_side: int,
+    *,
+    scale_limit: float = 3.5,
+    metadata: list[PageBounds] | None = None,
+) -> Image:
+    width, height = page.get_size()
+    scale = min(scale_limit, max_side / max(width, height))
+    with closing(page.render(scale=scale)) as bitmap, bitmap.to_pil() as image:
+        if metadata is None:
+            return image.convert("RGB")
+        if metadata:
+            # Convert from PDF canvas coordinates so rotated and cropped pages
+            # use the same layout as the bitmap seen in the preview.
+            position = bitmap.get_posconv(page)
+            corners = [
+                position.to_bitmap(x, y)
+                for left, bottom, right, top in metadata
+                for x, y in ((left, bottom), (right, top))
+            ]
+            xs, ys = zip(*corners)
+            crop = (
+                max(0, min(xs)), max(0, min(ys)),
+                min(image.width, max(xs)), min(image.height, max(ys)),
+            )
+        else:
+            # The document is an invoice, but its header labels have no text boxes.
+            crop = (0, 0, image.width, max(1, round(image.height * 0.35)))
+        with image.crop(crop) as header:
+            return header.convert("RGB")
+
+
+def _read_pdf_page(path: Path, page: int) -> tuple[list[PageValue], Image | None, set[str] | None, int]:
     import pypdfium2 as pdfium
 
     with _PDF_LOCK, closing(pdfium.PdfDocument(path)) as document:
         page_count = len(document)
         if not 0 <= page < page_count:
             raise IndexError("PDF 页码超出范围。")
-        with closing(document[page]) as pdf_page:
-            if read_text:
-                with closing(pdf_page.get_textpage()) as text_page:
-                    text = text_page.get_text_bounded()
-                if _has_text_layer(text):
-                    return text, None, page_count
-            width, height = pdf_page.get_size()
-            scale = min(3.5, max_side / max(width, height))
-            with closing(pdf_page.render(scale=scale)) as bitmap:
-                return "", bitmap.to_pil().convert("RGB"), page_count
+        with closing(document[page]) as pdf_page, closing(pdf_page.get_textpage()) as text_page:
+            text = _clean(text_page.get_text_bounded())
+            if not _has_text_layer(text):
+                return [], _render_pdf_image(pdf_page, OCR_MAX_SIDE), None, page_count
+
+            values = list(_page_values(page + 1, text))
+            located, regions = _invoice_geometry(page + 1, text_page, pdf_page.get_bbox(), text)
+            located_fields = {field for field, _, _ in located}
+            values = [candidate for candidate in values if candidate[0] not in located_fields]
+            values.extend(located)
+            is_invoice = any(field == "kind" and value in {"发票", "发票核验"} for field, value, _ in values)
+            targets = _INVOICE_LABELS.keys() if is_invoice else regions.keys()
+            missing = targets - {field for field, _, _ in values}
+            image = None
+            if missing:
+                bounds = [bound for field in missing for bound in regions[field]] if missing <= regions.keys() else []
+                image = _render_pdf_image(pdf_page, OCR_MAX_SIDE, metadata=bounds)
+            return _with_source(values, "PDF 文字层"), image, missing, page_count
 
 
 def _has_text_layer(text: str) -> bool:
@@ -151,16 +204,24 @@ def _has_text_layer(text: str) -> bool:
     return readable >= 16 and text.count("\ufffd") < readable / 3
 
 
-def render_preview(path: Path, page: int = 0) -> tuple[bytes, int]:
+def render_preview(path: Path, page: int = 0, *, max_side: int = PREVIEW_MAX_SIDE) -> tuple[bytes, int]:
     """Return a scaled PNG preview and total page count for a local proof."""
+    max_side = max(1, min(max_side, PREVIEW_MAX_ZOOM_SIDE))
     suffix = path.suffix.lower()
     if suffix == ".pdf":
-        _, image, page_count = _read_pdf_page(path, page, PREVIEW_MAX_SIDE, read_text=False)
-        assert image is not None
+        import pypdfium2 as pdfium
+
+        with _PDF_LOCK, closing(pdfium.PdfDocument(path)) as document:
+            page_count = len(document)
+            if not 0 <= page < page_count:
+                raise IndexError("PDF 页码超出范围。")
+            with closing(document[page]) as pdf_page:
+                scale_limit = 3.5 if max_side <= PREVIEW_MAX_SIDE else float("inf")
+                image = _render_pdf_image(pdf_page, max_side, scale_limit=scale_limit)
     elif suffix in _IMAGE_SUFFIXES:
         if page != 0:
             raise IndexError("图片只有一页。")
-        image = _read_image(path, PREVIEW_MAX_SIDE)
+        image = _read_image(path, max_side)
         page_count = 1
     else:
         raise ValueError("仅支持 PDF、JPG 和 PNG。")
@@ -244,6 +305,58 @@ def _as_date(match: re.Match[str]) -> str:
         return ""
 
 
+def _invoice_geometry(
+    page: int, text_page: PdfTextPage, page_bounds: PageBounds, text: str
+) -> tuple[list[PageValue], dict[str, list[PageBounds]]]:
+    from pypdfium2 import PdfiumError
+
+    page_left, page_bottom, page_right, page_top = page_bounds
+    values: list[PageValue] = []
+    regions: dict[str, list[PageBounds]] = {}
+    for field, labels in _INVOICE_LABELS.items():
+        seen: set[int] = set()
+        for label in labels:
+            if label not in text:
+                continue
+            with closing(text_page.search(label)) as search:
+                while occurrence := search.get_next():
+                    index, length = occurrence
+                    if index in seen:
+                        continue
+                    seen.add(index)
+                    try:
+                        boxes = [text_page.get_charbox(i) for i in range(index, index + length)]
+                    except PdfiumError:
+                        continue
+                    left = min(box[0] for box in boxes)
+                    bottom = min(box[1] for box in boxes)
+                    right = max(box[2] for box in boxes)
+                    top = max(box[3] for box in boxes)
+                    height = top - bottom
+                    # A label split across rows does not define a safe right-hand field.
+                    if not 0 < height <= right - left:
+                        continue
+                    row_bottom = max(page_bottom, bottom - height * 0.2)
+                    row_top = min(page_top, top + height * 0.2)
+                    row_right = min(page_right, right + height * 36)
+                    if right + 0.2 >= row_right:
+                        continue
+                    regions.setdefault(field, []).append(
+                        (max(page_left, left - height), max(page_bottom, bottom - height * 0.45),
+                         row_right, min(page_top, top + height * 0.45))
+                    )
+                    raw = _clean(text_page.get_text_bounded(right + 0.2, row_bottom, row_right, row_top))
+                    field_text = raw.strip(" \t\r\n:：=")
+                    pattern = _INVOICE_NUMBER if field == "invoice_number" else _DATE
+                    match = re.fullmatch(pattern, field_text)
+                    if match is None:
+                        continue
+                    value = re.sub(r"[ \t]+", "", match[1]) if field == "invoice_number" else _as_date(match)
+                    if value:
+                        values.append((field, value, {"page": page, "text": f"{label}：{field_text}"}))
+    return values, regions
+
+
 def _kind(page: int, text: str) -> tuple[str, Evidence] | None:
     for kind, pattern in _KIND_PATTERNS:
         match = next(iter(_matches(page, text, pattern)), None)
@@ -252,7 +365,7 @@ def _kind(page: int, text: str) -> tuple[str, Evidence] | None:
     return None
 
 
-def _page_values(page: int, text: str) -> Iterable[tuple[str, str | int, Evidence]]:
+def _page_values(page: int, text: str) -> Iterable[PageValue]:
     kind = _kind(page, text)
     if kind is not None:
         yield "kind", *kind
@@ -263,7 +376,7 @@ def _page_values(page: int, text: str) -> Iterable[tuple[str, str | int, Evidenc
             break
 
     number_patterns = {
-        "invoice_number": r"发票(?:号码|编号|号)" + _GAP + r"((?:[0-9][ \t]?){8,30})(?![0-9])",
+        "invoice_number": rf"(?:{'|'.join(_INVOICE_LABELS['invoice_number'])}){_GAP}{_INVOICE_NUMBER}",
         "order_number": r"订单(?:号码|编号|号)" + _GAP + r"([A-Za-z0-9][A-Za-z0-9-]{5,39})(?![A-Za-z0-9-])",
     }
     for field, pattern in number_patterns.items():
@@ -318,10 +431,17 @@ def _page_values(page: int, text: str) -> Iterable[tuple[str, str | int, Evidenc
 
 def parse_pages(pages: Iterable[tuple[int, str]]) -> Recognition:
     """Parse page-local candidates conservatively and retain their short evidence."""
+    return _resolve_values(chain.from_iterable(_page_values(page, _clean(text)) for page, text in pages))
+
+
+def _with_source(values: Iterable[PageValue], source: str) -> list[PageValue]:
+    return [(field, value, {**evidence, "source": source}) for field, value, evidence in values]
+
+
+def _resolve_values(values: Iterable[PageValue]) -> Recognition:
     candidates: dict[str, dict[str | int, Evidence]] = {}
-    for page, text in pages:
-        for field, value, source in _page_values(page, _clean(text)):
-            candidates.setdefault(field, {}).setdefault(value, source)
+    for field, value, source in values:
+        candidates.setdefault(field, {}).setdefault(value, source)
 
     result = Recognition(
         kind="",
@@ -357,7 +477,7 @@ def recognize(
 ) -> Recognition:
     """Read local PDF or image pages and return JSON-compatible OCR suggestions."""
     suffix = path.suffix.lower()
-    pages: list[tuple[int, str]] = []
+    values: list[PageValue] = []
     warnings: list[str] = []
     if suffix not in _IMAGE_SUFFIXES and suffix != ".pdf":
         result = parse_pages(())
@@ -374,30 +494,33 @@ def recognize(
 
         try:
             if suffix == ".pdf":
-                text, image, page_count = _read_pdf_page(path, page, OCR_MAX_SIDE, read_text=True)
+                page_values, image, ocr_fields, page_count = _read_pdf_page(path, page)
             else:
-                text, image = "", _read_image(path, OCR_MAX_SIDE)
+                page_values, image, ocr_fields = [], _read_image(path, OCR_MAX_SIDE), None
         except Exception:
             warnings.append(f"第 {page + 1} 页无法读取，请检查文件是否损坏或加密。")
             break
 
+        values.extend(page_values)
         if image is not None:
             with image:
                 if not model_missing:
                     try:
                         text = _ocr_text(image, model_dir)
+                        ocr_values = _page_values(page + 1, _clean(text))
+                        if ocr_fields is not None:
+                            ocr_values = (candidate for candidate in ocr_values if candidate[0] in ocr_fields)
+                        values.extend(_with_source(ocr_values, "离线 OCR"))
                     except FileNotFoundError as exc:
                         warnings.append(str(exc))
                         model_missing = True
                     except Exception:
                         warnings.append(f"第 {page + 1} 页图像识别失败，可手工填写。")
-        if text.strip():
-            pages.append((page + 1, text))
         page += 1
 
     if page_count > MAX_OCR_PDF_PAGES:
         warnings.append(f"单个 PDF 最多识别前 {MAX_OCR_PDF_PAGES} 页，其余页面可手工核对。")
-    result = parse_pages(pages)
+    result = _resolve_values(values)
     result["warnings"].extend(warnings)
     if not result["evidence"] and not result["warnings"]:
         result["warnings"].append("未识别出可用字段，可手工填写。")

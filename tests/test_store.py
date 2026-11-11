@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+import sqlite3
 
 import pytest
 
+from reimbursement.models import voucher_total_cents
 from reimbursement.store import Store
 
 
@@ -82,3 +84,95 @@ def test_only_confirmed_financial_edits_reset_status(ledger, tmp_path):
     (loose,) = ledger.snapshot(batch.id).attachments
     assert loose.expense_id is None
     assert loose.path.exists()
+
+
+def import_voucher(ledger, batch_id, tmp_path, name, category="其他", **fields):
+    path = tmp_path / f"{name}.pdf"
+    path.write_bytes(name.encode("utf-8"))
+    voucher, created = ledger.import_file(batch_id, category, path)
+    assert created
+    return ledger.update_attachment(voucher.id, **fields)
+
+
+@pytest.mark.parametrize(
+    ("mode", "original_cents", "expected_mode", "expected_cents"),
+    [
+        ("legacy", 23740, "vouchers", 51116),
+        ("legacy", 20000, "legacy", 20000),
+        ("manual", 23740, "manual", 23740),
+        ("vouchers", None, "vouchers", 51116),
+    ],
+)
+def test_joining_another_invoice_recalculates_only_when_supported(
+    ledger, tmp_path, mode, original_cents, expected_mode, expected_cents,
+):
+    batch = ledger.create_batch("成员", "课题组", "20261110")
+    original = import_voucher(
+        ledger, batch.id, tmp_path, "原发票", kind="发票", amount_cents=23740, invoice_number="12345678",
+    )
+    expense = ledger.create_expense_with_vouchers(
+        batch.id, "其他", {original.id: {}}, title="出行", date="2026-08-21",
+        status="included", amount_mode=mode, amount_cents=original_cents,
+    )
+    extra = import_voucher(
+        ledger, batch.id, tmp_path, "新增发票", kind="发票", amount_cents=27376, invoice_number="87654321",
+    )
+    changed = ledger.group_attachments(batch.id, "其他", [extra.id], expense.id)
+    assert (changed.amount_mode, changed.amount_cents, changed.status) == (expected_mode, expected_cents, "pending")
+
+    confirmed = ledger.save_expense_with_vouchers(expense.id, {}, amount_mode="vouchers", status="included")
+    assert confirmed.amount_cents == 51116
+    ledger.remove_attachment(extra.id)
+    (reopened,) = ledger.snapshot(batch.id).expenses
+    assert (reopened.amount_cents, reopened.status) == (23740, "pending")
+
+
+def test_creating_a_group_rolls_back_vouchers_and_expense_on_failed_confirmation(ledger, tmp_path):
+    batch = ledger.create_batch("成员", "课题组", "20261110")
+    invoice = import_voucher(ledger, batch.id, tmp_path, "滴滴发票", "差旅")
+    itinerary = import_voucher(ledger, batch.id, tmp_path, "滴滴行程单", "差旅")
+    trip = ledger.create_trip(batch.id, "市内出行", "2026-09-12", "2026-09-12")
+    vouchers = {
+        invoice.id: {"kind": "发票", "amount_cents": 25350},
+        itinerary.id: {"kind": "行程单", "amount_cents": 25350},
+    }
+    before = ledger.snapshot(batch.id)
+    with pytest.raises(ValueError, match="发生日期"):
+        ledger.create_expense_with_vouchers(
+            batch.id, "差旅", vouchers, trip_id=trip.id, title="打车", status="included",
+        )
+    assert ledger.snapshot(batch.id) == before
+
+    expense = ledger.create_expense_with_vouchers(
+        batch.id, "差旅", vouchers, trip_id=trip.id, title="打车", date="2026-09-12", status="included",
+    )
+    assert expense.amount_cents == 25350
+    assert all(item.expense_id == expense.id for item in ledger.snapshot(batch.id).attachments)
+
+
+def test_voucher_total_deduplicates_and_excludes_auxiliary_documents():
+    primary = {"kind": "发票", "amount_cents": 23740, "invoice_number": "12345678"}
+    duplicate = {**primary, "invoice_number": "1234 5678"}
+    extra = {"kind": "发票", "amount_cents": 27376, "invoice_number": "87654321"}
+    payment = {"kind": "支付记录", "amount_cents": 51116}
+    assert voucher_total_cents([primary, duplicate, extra, payment], min_items=2) == 51116
+    assert voucher_total_cents([primary, duplicate], min_items=2) is None
+    assert voucher_total_cents([primary, {**duplicate, "amount_cents": 27000}]) is None
+    assert voucher_total_cents([primary, {**extra, "amount_cents": None}]) is None
+
+
+def test_migration_preserves_confirmed_expense_and_marks_amount_origin_as_legacy(tmp_path):
+    root = tmp_path / "old-ledger"
+    with closing(Store(root)) as ledger:
+        batch = ledger.create_batch("成员", "课题组", "20261110")
+        ledger.create_expense(
+            batch.id, "其他", title="出行", date="2026-08-21", amount_cents=23740, status="included",
+        )
+    with closing(sqlite3.connect(root / "ledger.sqlite3")) as database:
+        database.execute("ALTER TABLE expenses DROP COLUMN amount_mode")
+        database.execute("ALTER TABLE attachments DROP COLUMN amount_role")
+        database.execute("PRAGMA user_version = 1")
+
+    with closing(Store(root)) as migrated:
+        (expense,) = migrated.snapshot(batch.id).expenses
+        assert (expense.amount_mode, expense.amount_cents, expense.status) == ("legacy", 23740, "included")
