@@ -42,7 +42,7 @@ def _pdf(
     writer.write(path)
 
 
-def _invoice_pdf(path, number: str = "") -> None:
+def _invoice_pdf(path, number: str = "", amount: str = "12.34") -> None:
     # Map visible placeholder glyphs to Chinese so this test needs no CJK font.
     pairs = zip("ABCDEFGHIJKLM", "发票号码开日期电子价税合计", strict=True)
     chars = "\n".join(f"<{ord(glyph):02X}> <{ord(character):04X}>" for glyph, character in pairs)
@@ -58,7 +58,7 @@ def _invoice_pdf(path, number: str = "") -> None:
         "1 0 0 1 25 180 Tm (HIAB) Tj\n"
         "1 0 0 1 105 160 Tm (ABCD:) Tj\n"
         "1 0 0 1 105 145 Tm (EBFG:) Tj\n"
-        "1 0 0 1 30 70 Tm (JKLM: 12.34) Tj\n"
+        f"1 0 0 1 30 70 Tm (JKLM: {amount}) Tj\n"
         "1 0 0 1 150 145 Tm (2026-08-21) Tj\n"
         f"1 0 0 1 150 160 Tm ({number}) Tj\nET"
     )
@@ -266,3 +266,79 @@ def test_cancellation_before_first_page_skips_file_read(tmp_path) -> None:
     result = recognize(tmp_path / "absent.pdf", is_cancelled=lambda: True)
     assert result["evidence"] == {}
     assert result["warnings"] == ["识别已取消。"]
+
+
+@pytest.mark.parametrize("aviation", [False, True])
+def test_invoice_totals_follow_layout_instead_of_pdf_text_order(tmp_path, aviation):
+    path = tmp_path / "layout.pdf"
+    characters = "发票号码开日期电子价税合计小写航空运输客行程单"
+    glyphs = {character: chr(65 + index) for index, character in enumerate(characters)}
+    chars = "\n".join(f"<{ord(glyph):02X}> <{ord(character):04X}>" for character, glyph in glyphs.items())
+    cmap = (
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+        "/CMapName /Totals def\n/CMapType 2 def\n"
+        "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+        f"{len(glyphs)} beginbfchar\n{chars}\nendbfchar\n"
+        "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+    )
+    def encoded(text):
+        return "".join(glyphs.get(c, c) for c in text)
+    header = "电子发票航空运输电子客票行程单" if aviation else "电子发票"
+    label = "合计" if aviation else "小写"
+    x, y = (200, 80) if aviation else (30, 80)
+    value_y = 70 if aviation else 80
+    # The number is emitted first, so a text-adjacency regex cannot pair it.
+    layout = (f"BT /F1 9 Tf 1 0 0 1 220 {value_y} Tm (432.10) Tj\n"
+              f"1 0 0 1 25 180 Tm ({encoded(header)}) Tj\n"
+              f"1 0 0 1 25 140 Tm ({encoded('发票号码')}:12345678901234567890) Tj\n"
+              f"1 0 0 1 {x} {y} Tm ({encoded(label)}) Tj\nET")
+    _pdf(path, layout=layout.encode("ascii"), unicode_map=cmap.encode("ascii"))
+    result = recognize(path)
+    assert result["kind"] == "发票"
+    assert result["total_cents"] == 43210
+    assert result["evidence"]["total_cents"]["source"] == "PDF 文字层"
+
+
+def test_missing_invoice_total_triggers_full_page_ocr_without_overwriting_metadata(tmp_path, monkeypatch):
+    path = tmp_path / "missing-total.pdf"
+    _invoice_pdf(path, "12345678901234567890", amount="")
+    def fake_ocr(image, model_dir):
+        assert image.height == 700
+        return "电子发票\n价税合计：¥36.50\n开票日期：2020-01-01\n发票号码：99999999"
+    monkeypatch.setattr(recognition, "_ocr_text", fake_ocr)
+    result = recognize(path, tmp_path)
+    assert result["total_cents"] == 3650
+    assert result["invoice_date"] == "2026-08-21"
+    assert result["invoice_number"] == "12345678901234567890"
+
+
+def test_aviation_invoice_and_combined_taxi_document_classification():
+    flight = parse_pages([(1, "电子发票（航空运输电子客票行程单）\n票价 CNY 300.00\n合计 CNY 390.00")])
+    assert (flight["kind"], flight["total_cents"]) == ("发票", 39000)
+    combined = parse_pages([(1, "电子发票\n价税合计 ¥36.00"), (2, "滴滴行程单\n费用合计 ¥36.00")])
+    assert (combined["kind"], combined["total_cents"]) == ("发票", 3600)
+    assert not any("凭证类型" in warning for warning in combined["warnings"])
+    conflict = parse_pages([(1, "电子发票\n价税合计 ¥36.00"), (2, "行程单\n费用合计 ¥38.00")])
+    assert conflict["total_cents"] is None
+    verification = parse_pages([(1, "电子发票\n当日查验次数：第1次\n查验时间：2026-11-11\n价税合计 ¥36.00")])
+    assert verification["kind"] == "发票核验"
+
+
+def test_order_and_wallet_features_not_filename_or_invoice_links():
+    order = parse_pages([(1, "订单详情\n已出票\n864\n￥\n出票成功\n订单号：123456789\n申请电子发票")])
+    assert (order["kind"], order["total_cents"]) == ("订单", 86400)
+    wallet = parse_pages([(1, "全部账单\n微信转账\n-1234.50\n当前状态\n对方已收钱\n支付方式\n零钱\n转账单号：123456789\n申请电子发票")])
+    assert wallet["kind"] == "支付记录" and wallet["paid_cents"] == 123450
+    income = parse_pages([(1, "微信转账\n+1234.50\n当前状态\n支付方式")])
+    assert income["paid_cents"] is None
+
+
+def test_refund_is_deduplicated_with_net_and_original_evidence():
+    text = "交易详情\n-500.00\n当前状态\n已退款(¥20.00)\n退款记录\n已退款¥20.00\n支付方式\n零钱"
+    result = parse_pages([(1, text)])
+    assert (result["charged_cents"], result["refund_cents"], result["paid_cents"]) == (50000, 2000, 48000)
+    assert "500.00" in result["evidence"]["paid_cents"]["text"]
+    conflicting = parse_pages([(1, text + "\n已退款¥25.00")])
+    assert conflicting["paid_cents"] is None
+    records_only = parse_pages([(1, "交易详情\n-500.00\n退款记录\n已退款¥20.00\n已退款¥20.00\n支付方式")])
+    assert records_only["paid_cents"] is None

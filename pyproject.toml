@@ -1,6 +1,6 @@
 [project]
 name = "lab-reimbursement"
-version = "0.1.3"
+version = "0.1.4"
 description = "课题组报销整理工作台"
 requires-python = ">=3.12,<3.13"
 dependencies = [

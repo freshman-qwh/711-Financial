@@ -40,6 +40,8 @@ class Recognition(TypedDict):
     tax_cents: int | None
     total_cents: int | None
     paid_cents: int | None
+    charged_cents: int | None
+    refund_cents: int | None
     evidence: dict[str, Evidence]
     warnings: list[str]
 
@@ -59,7 +61,7 @@ _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 _PDF_LOCK = Lock()  # PDFium calls must be serialized across all documents.
 _OCR_LOCK = Lock()  # RapidOCR's reusable engine mutates its call configuration.
 _GAP = r"[\s:：=]{0,16}"
-_CURRENCY = r"(?:人民币[ \t]*)?[¥][ \t\n]{0,8}"
+_CURRENCY = r"(?:人民币[ \t]*)?(?:¥|CNY|RMB)[ \t\n]{0,8}"
 _UNIT = r"(?:[ \t]*\((?:元|人民币)\))?"
 _AMOUNT = r"([-+]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,12})(?:\.[0-9]{1,2})?)(?![0-9.,:／/%‰\-]|[ \t]*[%‰])"
 _DATE = (
@@ -70,7 +72,7 @@ _DATE = (
 )
 _INVOICE_LABELS = {
     "invoice_number": ("发票号码", "发票编号", "发票号"),
-    "invoice_date": ("开票日期", "开具日期", "开票时间", "开具时间"),
+    "invoice_date": ("开票日期", "开具日期", "开票时间", "开具时间", "填开日期"),
 }
 _INVOICE_NUMBER = r"((?:[0-9][ \t]?){8,30})(?![0-9])"
 _DATE_FIELDS = {
@@ -95,15 +97,17 @@ _FIELD_LABELS = {
     "tax_cents": "税额",
     "total_cents": "凭证合计",
     "paid_cents": "实付金额",
+    "charged_cents": "原支付金额",
+    "refund_cents": "退款金额",
 }
 _KIND_PATTERNS = (
-    ("发票核验", r"发票(?:查验|核验)|查验结果"),
-    ("行程单", r"(?:网约车|打车|电子|出租车|出租汽车)?行程单|行程明细|行程信息单"),
+    ("发票核验", r"发票(?:查验|核验)|查验结果|当日查验次数|查验时间|national-invoice-check"),
     ("发票", r"(?:全电|电子|数电|增值税(?:专用|普通)?)(?:\([^)]{0,25}\))?发票|发票\((?:电子|数电)\)|"
      r"发票号码.{0,40}开票日期"),
+    ("行程单", r"(?:网约车|打车|电子|出租车|出租汽车)?行程单|行程明细|行程信息单"),
     ("水单", r"酒店水单|住宿水单|酒店账单|宾客账单"),
     ("车票", r"铁路电子客票|电子客票|铁路车票|购票信息单|火车票"),
-    ("支付记录", r"支付记录|付款记录|支付凭证|转账成功|交易详情"),
+    ("支付记录", r"支付记录|付款记录|支付凭证|转账成功|交易详情|微信转账|转账单号|对方已收钱"),
     ("订单", r"订单详情|订单信息"),
     ("支付记录", r"支付成功|付款成功|支付时间|付款时间"),
     ("订单", r"订单号|下单时间"),
@@ -111,6 +115,7 @@ _KIND_PATTERNS = (
     ("说明", r"情况说明|费用说明|报销说明"),
 )
 _TITLE_PATTERNS = (
+    ("机票", r"航空运输电子客票|航班号|已出票"),
     ("打车", r"网约车|打车|滴滴出行|高德出行|出租汽车|出租车|乘车服务"),
     ("住宿", r"住宿服务|入住日期|入住时间|住宿水单|酒店水单"),
     ("过路费", r"通行费|过路费|通行时间"),
@@ -185,16 +190,19 @@ def _read_pdf_page(path: Path, page: int) -> tuple[list[PageValue], Image | None
 
             values = list(_page_values(page + 1, text))
             located, regions = _invoice_geometry(page + 1, text_page, pdf_page.get_bbox(), text)
+            located.extend(_amount_geometry(page + 1, text_page, pdf_page.get_bbox(), text))
             located_fields = {field for field, _, _ in located}
             values = [candidate for candidate in values if candidate[0] not in located_fields]
             values.extend(located)
             is_invoice = any(field == "kind" and value in {"发票", "发票核验"} for field, value, _ in values)
-            targets = _INVOICE_LABELS.keys() if is_invoice else regions.keys()
+            targets = set(_INVOICE_LABELS) if is_invoice else set(regions)
+            if is_invoice:
+                targets.add("total_cents")
             missing = targets - {field for field, _, _ in values}
             image = None
             if missing:
                 bounds = [bound for field in missing for bound in regions[field]] if missing <= regions.keys() else []
-                image = _render_pdf_image(pdf_page, OCR_MAX_SIDE, metadata=bounds)
+                image = _render_pdf_image(pdf_page, OCR_MAX_SIDE, metadata=None if "total_cents" in missing else bounds)
             return _with_source(values, "PDF 文字层"), image, missing, page_count
 
 
@@ -357,10 +365,51 @@ def _invoice_geometry(
     return values, regions
 
 
+def _amount_geometry(page: int, text_page: PdfTextPage, page_bounds: PageBounds, text: str) -> list[PageValue]:
+    """Read the total next to its label, independently of PDF object order."""
+    from pypdfium2 import PdfiumError
+
+    aviation = "航空运输电子客票" in text
+    if "发票" not in text:
+        return []
+    left_edge, bottom_edge, right_edge, top_edge = page_bounds
+    values = []
+    for label in (("合计",) if aviation else ("小写",)):
+        with closing(text_page.search(label)) as search:
+            while occurrence := search.get_next():
+                index, length = occurrence
+                try:
+                    boxes = [text_page.get_charbox(i) for i in range(index, index + length)]
+                except PdfiumError:
+                    continue
+                left, bottom = min(b[0] for b in boxes), min(b[1] for b in boxes)
+                right, top = max(b[2] for b in boxes), max(b[3] for b in boxes)
+                height = top - bottom
+                if not 0 < height <= right - left:
+                    continue
+                if aviation:
+                    bounds = (max(left_edge, left - height * .4), max(bottom_edge, bottom - height * 2.2),
+                              min(right_edge, left + height * 15), bottom - height * .15)
+                else:
+                    bounds = (right + .1, max(bottom_edge, bottom - height * .4),
+                              right_edge, min(top_edge, top + height * .4))
+                raw = _clean(text_page.get_text_bounded(*bounds)).strip()
+                match = re.fullmatch(rf"[\s)）:：]*(?:{_CURRENCY})?{_AMOUNT}\s*", raw)
+                if match:
+                    values.append(("total_cents", _cents(match[1]), {
+                        "page": page, "text": f"{label}：{raw}",
+                    }))
+    return values
+
+
 def _kind(page: int, text: str) -> tuple[str, Evidence] | None:
     for kind, pattern in _KIND_PATTERNS:
         match = next(iter(_matches(page, text, pattern)), None)
         if match is not None:
+            if (kind == "发票" and re.search(r"订单详情|交易详情|全部账单|微信转账", text)
+                    and not any(label in text for label in _INVOICE_LABELS["invoice_number"])):
+                # A purchase/payment screen may offer an electronic-invoice link.
+                continue
             return kind, match[1]
     return None
 
@@ -416,17 +465,60 @@ def _page_values(page: int, text: str) -> Iterable[PageValue]:
     if kind is not None:
         if kind[0] in {"发票", "发票核验"}:
             gross_patterns.append(rf"\(?小写\)?{_GAP}(?:{_CURRENCY})?{_AMOUNT}")
+            if "航空运输电子客票" in text:
+                gross_patterns.append(rf"合计{_GAP}{_CURRENCY}{_AMOUNT}")
         elif kind[0] in {"行程单", "订单", "水单", "车票"}:
             gross_patterns.append(
                 rf"(?:行程总金额|行程金额|费用合计|金额合计|订单总额|订单金额|合计金额|总金额|总费用|票价|合计)"
                 rf"{_UNIT}{_GAP}(?:{_CURRENCY})?{_AMOUNT}"
             )
+            if kind[0] == "订单":
+                # Issued flight orders put their total immediately under the
+                # header/status; the small currency glyph may be missed by OCR.
+                gross_patterns.append(rf"订单详情\s+已出票\s+(?:{_CURRENCY})?{_AMOUNT}(?=\s|$)")
         elif kind[0] == "支付记录":
             for match, source in _matches(page, text, rf"(?:支付|付款)成功{_GAP}{_CURRENCY}{_AMOUNT}"):
                 yield "paid_cents", _cents(match[1]), source
+            yield from _payment_values(page, text)
     for pattern in gross_patterns:
         for match, source in _matches(page, text, pattern):
             yield "total_cents", _cents(match[1]), source
+
+
+def _payment_values(page: int, text: str) -> Iterable[PageValue]:
+    """Read debit-style wallet statements, keeping refund evidence separate."""
+    if "支付方式" not in text or not re.search(r"当前状态|交易详情|账单详情", text):
+        return
+    debits = {}
+    for match, source in _matches(page, text, rf"(?m)^[ \t]*-(?:{_CURRENCY})?{_AMOUNT}[ \t]*$"):
+        cents = _cents(match[1])
+        if cents >= 0:
+            debits[cents] = source
+            yield "charged_cents", cents, source
+    if len(debits) != 1:
+        return
+    charged, source = next(iter(debits.items()))
+    if "退款" not in text:
+        yield "paid_cents", charged, source
+        return
+    refunds = {}
+    for match, refund_source in _matches(page, text, rf"已退款[ \t\n:(]{{0,8}}{_CURRENCY}{_AMOUNT}"):
+        cents = _cents(match[1])
+        refunds[cents] = refund_source
+        yield "refund_cents", cents, refund_source
+    yield "warning", "账单含退款，请核对退款是否完整；识别明细保留原支付和退款金额。", source
+    summary_refunds = {
+        _cents(match[1])
+        for match, _ in _matches(page, text, rf"当前状态{_GAP}已退款[ \t\n:(]{{0,8}}{_CURRENCY}{_AMOUNT}")
+    }
+    # Only the statement's status summary can establish a refund total.
+    # Equal amounts in separate refund records need not be the same refund.
+    if len(refunds) == 1 and summary_refunds == set(refunds):
+        refund = next(iter(refunds))
+        if 0 <= refund <= charged:
+            yield "paid_cents", charged - refund, {
+                "page": page, "text": f"原支付 {charged / 100:.2f} - 已退款 {refund / 100:.2f} = {(charged - refund) / 100:.2f}",
+            }
 
 
 def parse_pages(pages: Iterable[tuple[int, str]]) -> Recognition:
@@ -455,10 +547,19 @@ def _resolve_values(values: Iterable[PageValue]) -> Recognition:
         tax_cents=None,
         total_cents=None,
         paid_cents=None,
+        charged_cents=None,
+        refund_cents=None,
         evidence={},
         warnings=[],
     )
     for field, values in candidates.items():
+        if field == "warning":
+            result["warnings"].extend(values)
+            continue
+        if field == "kind" and set(values) == {"发票", "行程单"}:
+            result["kind"] = "发票"
+            result["evidence"]["kind"] = values["发票"]
+            continue
         if len(values) > 1:
             if field in _FIELD_LABELS:
                 result["warnings"].append(f"{_FIELD_LABELS[field]}识别到多个不同值，请核对。")

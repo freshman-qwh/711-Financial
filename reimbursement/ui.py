@@ -481,6 +481,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(more)
         self.edit_batch_action = menu.addAction("编辑当前批次", lambda: self.edit_batch(True))
         self.trips_action = menu.addAction("管理差旅行程", self.manage_trips)
+        self.recognize_batch_action = menu.addAction("重新识别本批附件", self.recognize_batch)
         menu.addSeparator()
         menu.addAction("补件提示设置", self.edit_settings)
         menu.addAction("使用说明与快捷键", self.show_help)
@@ -1005,6 +1006,7 @@ class MainWindow(QMainWindow):
         self.export_button.setEnabled(bool(expenses or attachments))
         self.edit_batch_action.setEnabled(self.batch_id is not None)
         self.trips_action.setEnabled(self.batch_id is not None)
+        self.recognize_batch_action.setEnabled(bool(attachments))
         self.batch_picker.setEnabled(self.batch_id is not None)
         for control in self.import_buttons:
             control.setEnabled(self.batch_id is not None)
@@ -1327,6 +1329,11 @@ class MainWindow(QMainWindow):
         removed = next((item for item in materials if self.selected == ("attachment", item.id)), None)
         self.refresh(("expense", removed.expense_id) if removed and removed.expense_id is not None else None)
 
+    def recognize_batch(self):
+        if self.snapshot:
+            for item in self.snapshot.attachments:
+                self.queue_ocr(item)
+
     def queue_ocr(self, item):
         if item.id in self.ocr_jobs:
             return
@@ -1470,16 +1477,22 @@ class MainWindow(QMainWindow):
         total = result.get("total_cents")
         return total if total is not None else result.get("paid_cents")
 
-    def voucher_draft(self, item):
+    def voucher_draft(self, item, cached=None):
         result = item.recognition or {}
-        fresh = not item.kind and item.amount_cents is None and not item.invoice_number
-        return {
-            "kind": (result.get("kind") or "") if fresh else item.kind,
-            "amount": money(self.recognized_cents(result) if fresh else item.amount_cents),
-            "invoice_number": (result.get("invoice_number") or "") if fresh else item.invoice_number,
+        draft = dict(cached) if cached is not None else {
+            "kind": item.kind,
+            "amount": money(item.amount_cents),
+            "invoice_number": item.invoice_number,
             "trip_id": item.trip_id,
             "amount_role": item.amount_role,
         }
+        edited = set(draft.get("edited_fields", ()))
+        suggestions = {"kind": result.get("kind") or "", "amount": money(self.recognized_cents(result)),
+                       "invoice_number": result.get("invoice_number") or ""}
+        for field, value in suggestions.items():
+            if not draft[field] and field not in edited:
+                draft[field] = value
+        return draft
 
     @staticmethod
     def voucher_fields(draft):
@@ -1504,7 +1517,7 @@ class MainWindow(QMainWindow):
             if self.current_attachment is not None and self.current_attachment.id == item.id and self.capture_voucher:
                 draft = self.capture_voucher()
             else:
-                draft = self.voucher_drafts.get(item.id) or self.voucher_draft(item)
+                draft = self.voucher_draft(item, self.voucher_drafts.get(item.id))
             vouchers[item.id] = self.voucher_fields(draft)
             vouchers[item.id]["trip_id"] = None
         return vouchers
@@ -1657,9 +1670,12 @@ class MainWindow(QMainWindow):
         self.current_attachment = item
         self.page = 0
         in_expense = self.expense_inputs is not None
-        draft = self.voucher_drafts.get(item.id) or self.voucher_draft(item)
+        draft = self.voucher_draft(item, self.voucher_drafts.get(item.id))
+        edited_fields = set(draft.get("edited_fields", ()))
         kind = choices([("请选择", "")] + [(value, value) for value in KINDS], draft["kind"])
+        kind.setAccessibleName("附件类型")
         amount = edit(draft["amount"], "附件金额，可空")
+        amount.setAccessibleName("附件金额")
         number = edit(draft["invoice_number"], "用于本地查重，可空")
         role = choices([("自动判断", "auto"), ("补充材料（不计金额）", "supporting")], draft.get("amount_role", "auto"))
         role.setAccessibleName("附件用途")
@@ -1691,16 +1707,16 @@ class MainWindow(QMainWindow):
             fields.addRow(trip_card)
         self.current_recognition = item.recognition or {}
 
-        def fill_missing():
+        def fill_missing(*, automatic=False):
             result = self.current_recognition
-            if not kind.currentData():
+            if not kind.currentData() and not (automatic and "kind" in edited_fields):
                 type_index = kind.findData(result.get("kind"))
                 if type_index >= 0:
                     kind.setCurrentIndex(type_index)
             cents = self.recognized_cents(result)
-            if not amount.text() and cents is not None:
+            if not amount.text() and cents is not None and not (automatic and "amount" in edited_fields):
                 amount.setText(money(cents))
-            if not number.text() and result.get("invoice_number"):
+            if not number.text() and result.get("invoice_number") and not (automatic and "invoice_number" in edited_fields):
                 number.setText(result["invoice_number"])
 
         def adopt():
@@ -1716,19 +1732,14 @@ class MainWindow(QMainWindow):
 
         def capture():
             return dict(kind=kind.currentData(), amount=amount.text(), invoice_number=number.text(),
-                        trip_id=trip.currentData() if not in_expense else None, amount_role=role.currentData())
+                        trip_id=trip.currentData() if not in_expense else None, amount_role=role.currentData(),
+                        edited_fields=sorted(edited_fields))
 
         self.capture_voucher = capture
-        self.prefill_voucher = None
-        if item.id not in self.voucher_drafts and not (item.kind or item.invoice_number or item.amount_cents is not None):
-            self.prefill_voucher = fill_missing
-
-        def stop_prefill():
-            self.prefill_voucher = None
-
-        kind.activated.connect(stop_prefill)
-        amount.textEdited.connect(stop_prefill)
-        number.textEdited.connect(stop_prefill)
+        self.prefill_voucher = partial(fill_missing, automatic=True)
+        kind.activated.connect(lambda _: edited_fields.add("kind"))
+        amount.textEdited.connect(lambda _: edited_fields.add("amount"))
+        number.textEdited.connect(lambda _: edited_fields.add("invoice_number"))
         if self.update_amount_preview:
             kind.currentIndexChanged.connect(self.update_amount_preview)
             amount.textChanged.connect(self.update_amount_preview)
@@ -1743,7 +1754,6 @@ class MainWindow(QMainWindow):
                 self.warn(error)
                 return
             self.voucher_drafts[item.id] = draft
-            stop_prefill()
             self.refresh(update_details=False)
             if draft["trip_id"] is not None:
                 self.notify("已关联到行程，作为行程附件导出。")
@@ -1794,7 +1804,8 @@ class MainWindow(QMainWindow):
         evidence = result.get("evidence") or {}
         labels = {
             "invoice_number": "发票号码", "invoice_date": "开票日期", "expense_date": "发生日期", "subtotal_cents": "未税",
-            "tax_cents": "税额", "total_cents": "价税或合计", "paid_cents": "实付",
+            "tax_cents": "税额", "total_cents": "价税或合计", "paid_cents": "实付（扣除已识别退款）" if result.get("refund_cents") is not None else "实付",
+            "charged_cents": "原支付", "refund_cents": "已退款",
         }
         lines = [f"识别候选 · {result.get('kind') or '类型待核'}"] if result else ["识别候选将在此处显示。"]
         for key, name in labels.items():

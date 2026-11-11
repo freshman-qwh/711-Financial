@@ -3,7 +3,7 @@ import time
 
 from PySide6.QtCore import QDate, QEvent, QPoint, QPointF, QTimer, Qt
 from PySide6.QtGui import QWheelEvent
-from PySide6.QtWidgets import QCalendarWidget, QDialog, QPushButton, QWidget
+from PySide6.QtWidgets import QCalendarWidget, QComboBox, QDialog, QLineEdit, QPushButton, QWidget
 
 from reimbursement import ui
 from reimbursement.exporter import build_plan
@@ -224,6 +224,78 @@ def test_project_and_attachment_views_keep_edits_and_allow_drag_detach(qt, tmp_p
         assert window.current_attachment.id == attachments[1].id
         assert not window.detail_tabs.isTabVisible(0)
         assert window.detail_tabs.currentWidget() is window.attachment_scroll
+    finally:
+        window.close()
+        store.close()
+
+
+def test_automatic_classification_fills_independent_fields_and_preserves_manual_edits(qt, tmp_path, monkeypatch):
+    store = Store(tmp_path / "app")
+    batch = store.create_batch("测试人", "测试组", "2026-11-11")
+    source = tmp_path / "凭证.pdf"
+    write_pdf(source, 220)
+    item, _ = store.import_file(batch.id, "差旅", source)
+    window = ui.MainWindow(store, Path("unused"))
+    try:
+        window.refresh(("attachment", item.id))
+        window.show()
+        qt.processEvents()
+        kind = next(c for c in window.attachment_scroll.findChildren(QComboBox) if c.accessibleName() == "附件类型")
+        amount = next(c for c in window.attachment_scroll.findChildren(QLineEdit) if c.accessibleName() == "附件金额")
+        amount.setText("12.34")
+        amount.textEdited.emit("12.34")
+        monkeypatch.setattr(ui, "recognize", lambda *a, **k: {"kind": "发票", "total_cents": 9999})
+        monkeypatch.setattr(window, "run_job", lambda action, success, failure, **k: success(action()))
+        window.queue_ocr(item)
+        assert kind.currentData() == "发票"
+        assert amount.text() == "12.34"
+        assert store.snapshot(batch.id).attachments[0].amount_cents is None
+
+        kind.setCurrentIndex(kind.findData("订单"))
+        kind.activated.emit(kind.currentIndex())
+        amount.clear()
+        amount.textEdited.emit("")
+        window.queue_ocr(item)
+        assert kind.currentData() == "订单" and amount.text() == ""
+        cached = window.capture_voucher()
+        assert window.voucher_draft(store.snapshot(batch.id).attachments[0], cached)["amount"] == ""
+
+        # A previously saved amount must not suppress automatic selection of a blank type.
+        saved = store.update_attachment(item.id, amount_cents=6789)
+        draft = window.voucher_draft(saved)
+        assert draft["kind"] == "发票" and draft["amount"] == "67.89"
+    finally:
+        window.close()
+        store.close()
+
+
+def test_batch_recognition_keeps_confirmed_values_and_membership(qt, tmp_path, monkeypatch):
+    store = Store(tmp_path / "app")
+    batch = store.create_batch("测试人", "测试组", "2026-11-11")
+    items = []
+    for name, cents in (("凭证一.pdf", 1200), ("凭证二.pdf", 2300)):
+        source = tmp_path / name
+        write_pdf(source, cents)
+        item, _ = store.import_file(batch.id, "日常", source)
+        items.append(item)
+    project = store.create_expense_with_vouchers(
+        batch.id, "日常", {a.id: dict(kind="发票", amount_cents=1000) for a in items},
+        title="采购", date="2026-11-11", amount_cents=2000, status="included",
+    )
+    window = ui.MainWindow(store, Path("unused"))
+    calls = []
+    def recognized(path, *a, **k):
+        calls.append(path)
+        return {"kind": "订单", "total_cents": 99999}
+    monkeypatch.setattr(ui, "recognize", recognized)
+    monkeypatch.setattr(window, "run_job", lambda action, success, failure, **k: success(action()))
+    try:
+        window.recognize_batch()
+        snapshot = store.snapshot(batch.id)
+        assert len(calls) == 2
+        assert snapshot.expenses == (project,)
+        assert all(a.kind == "发票" and a.amount_cents == 1000 and a.expense_id == project.id for a in snapshot.attachments)
+        assert all(a.recognition["kind"] == "订单" for a in snapshot.attachments)
     finally:
         window.close()
         store.close()
