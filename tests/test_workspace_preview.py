@@ -1,11 +1,15 @@
 from pathlib import Path
+from threading import Event
+from time import monotonic
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import QTimer, Qt
+from pypdf import PdfWriter
+from PySide6.QtCore import QPoint, QTimer, Qt
 from PySide6.QtTest import QTest
 
 from reimbursement import ui
+from reimbursement.preview_text import PreviewText, TextGlyph
 from reimbursement.smoke import write_pdf
 from reimbursement.store import Store
 
@@ -71,6 +75,167 @@ def test_preview_zoom_scroll_and_popup_restore(qt, workspace, tmp_path, suffix):
     window.preview.message("没有预览")
     QTest.mouseDClick(window.preview.image, Qt.MouseButton.LeftButton)
     assert window.preview_dialog is None
+
+
+def _position(preview, x, y):
+    rect = preview.image.pixmap_rect()
+    return QPoint(round(rect.left() + x * rect.width()), round(rect.top() + y * rect.height()))
+
+
+def _glyph(start, x, y):
+    return TextGlyph(start, start + 1, ((x, y), (x + 0.025, y), (x + 0.025, y + 0.045), (x, y + 0.045)))
+
+
+def test_preview_selects_and_copies_after_zoom_scroll_and_popup(qt, workspace, tmp_path, monkeypatch):
+    window, store, batch_id = workspace
+    source = tmp_path / "文字样本.png"
+    Image.new("RGB", (2400, 1050), "white").save(source)
+    item, _ = store.import_file(batch_id, "日常", source)
+    window.search.setText("文字样本")
+    window.refresh(("attachment", item.id))
+    assert window.pool.waitForDone(5000)
+    qt.processEvents()
+
+    result = PreviewText("89.50 元\n已付款", (
+        *(_glyph(i, 0.3 + 0.03 * i, 0.28) for i in range(5)),
+        _glyph(6, 0.475, 0.28),
+        *(_glyph(i, 0.3 + 0.03 * (i - 8), 0.34) for i in range(8, 11)),
+    ), "ocr")
+    calls = []
+
+    def extract(path, page, model_dir, *, force_ocr=False):
+        calls.append((path, page))
+        return result
+
+    monkeypatch.setattr(ui, "extract_preview_text", extract)
+    window.preview_text_toggle.click()
+    assert window.pool.waitForDone(5000)
+    qt.processEvents()
+    preview = window.preview
+    assert preview.page_text is result
+    assert "OCR" in window.preview_text_status.text()
+    assert not window.preview_copy.isEnabled()
+    window.zoom_actual.click()
+    window.zoom_in.click()
+    assert window.pool.waitForDone(5000)
+    qt.processEvents()
+    assert preview.pixmap.width() > preview.base_width
+
+    first = _position(preview, 0.312, 0.303)
+    third = _position(preview, 0.372, 0.303)
+    preview.ensureVisible(first.x(), first.y(), 70, 30)
+    assert preview.horizontalScrollBar().value() > 0 and preview.verticalScrollBar().value() > 0
+    assert preview.viewport().rect().contains(preview.image.mapTo(preview.viewport(), first))
+    QTest.mousePress(preview.image, Qt.MouseButton.LeftButton, pos=third)
+    QTest.mouseMove(preview.image, first)
+    QTest.mouseRelease(preview.image, Qt.MouseButton.LeftButton, pos=first)
+    assert preview.selected_text() == "89."
+    assert window.preview_copy.isEnabled()
+    snapshot = preview.image.grab()
+    ratio = snapshot.devicePixelRatio()
+    highlighted = snapshot.toImage().pixelColor(round(first.x() * ratio), round(first.y() * ratio))
+    assert highlighted.blue() > highlighted.red()
+    QTest.keyClick(preview.image, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+    assert qt.clipboard().text() == "89."
+
+    window.search.setFocus()
+    window.search.selectAll()
+    QTest.keyClick(window.search, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+    assert qt.clipboard().text() == "文字样本"
+    assert preview.selected_text() == "89."
+    window.preview_expand.click()
+    assert window.preview_dialog is not None
+    window.zoom_fit.click()
+    qt.processEvents()
+    assert preview.selected_text() == "89."
+    first = _position(preview, 0.312, 0.303)
+    last = _position(preview, 0.372, 0.363)
+    QTest.mousePress(preview.image, Qt.MouseButton.LeftButton, pos=first)
+    QTest.mouseMove(preview.image, last)
+    QTest.mouseRelease(preview.image, Qt.MouseButton.LeftButton, pos=last)
+    window.preview_copy.click()
+    assert qt.clipboard().text() == "89.50 元\n已付款"
+    assert window.preview_text_status.text() == "已复制所选文字"
+    QTest.mouseDClick(preview.image, Qt.MouseButton.LeftButton, pos=first)
+    assert window.preview_dialog is not None
+    QTest.keyClick(window.preview_dialog, Qt.Key.Key_Escape)
+    assert window.preview_dialog is None
+
+    window.preview_text_toggle.click()
+    assert preview.selected_text() == "" and not window.preview_copy.isEnabled()
+    window.preview_text_toggle.click()
+    assert preview.page_text is result
+    assert calls == [(item.path, 0)]
+
+
+def test_preview_discards_old_page_text_and_reuses_it_on_return(qt, workspace, tmp_path, monkeypatch):
+    window, store, batch_id = workspace
+    source = tmp_path / "两页.pdf"
+    writer = PdfWriter()
+    for _ in range(2):
+        writer.add_blank_page(400, 260)
+    writer.write(source)
+    item, _ = store.import_file(batch_id, "日常", source)
+    window.refresh(("attachment", item.id))
+    assert window.pool.waitForDone(5000)
+    qt.processEvents()
+
+    started, release = Event(), Event()
+    results = [PreviewText("甲", (_glyph(0, 0.3, 0.3),), "pdf"),
+               PreviewText("乙", (_glyph(0, 0.3, 0.3),), "pdf")]
+    forced = PreviewText("丙", (_glyph(0, 0.3, 0.3),), "ocr")
+    calls = []
+
+    def extract(path, page, model_dir, *, force_ocr=False):
+        calls.append((page, force_ocr))
+        if force_ocr:
+            return forced
+        if page == 0:
+            started.set()
+            assert release.wait(5)
+        return results[page]
+
+    monkeypatch.setattr(ui, "extract_preview_text", extract)
+    try:
+        window.preview_text_toggle.click()
+        assert started.wait(2)
+        window.next_page.click()
+        deadline = monotonic() + 3
+        while window.preview.page_text is None and monotonic() < deadline:
+            QTest.qWait(15)
+        assert window.preview.page_text is results[1]
+    finally:
+        release.set()
+    assert window.pool.waitForDone(5000)
+    qt.processEvents()
+    assert window.preview.page_text is results[1]
+    assert not window.preview_copy.isEnabled()
+
+    window.previous.click()
+    assert window.pool.waitForDone(5000)
+    qt.processEvents()
+    assert window.preview.page_text is results[0]
+    assert calls == [(0, False), (1, False)]
+
+    assert window.preview_ocr.isVisible()
+    window.preview_ocr.click()
+    assert window.pool.waitForDone(5000)
+    qt.processEvents()
+    assert window.preview.page_text is forced
+    assert window.preview_ocr.text() == "使用 PDF 原文"
+    window.next_page.click()
+    assert window.pool.waitForDone(5000)
+    qt.processEvents()
+    assert window.preview.page_text is results[1]
+    window.previous.click()
+    assert window.pool.waitForDone(5000)
+    qt.processEvents()
+    assert window.preview.page_text is forced
+    window.preview_ocr.click()
+    assert window.preview.page_text is results[0]
+    window.preview_ocr.click()
+    assert window.preview.page_text is forced
+    assert calls == [(0, False), (1, False), (0, True)]
 
 
 def test_same_lane_drop_preserves_trip_and_cross_lane_clears_it(workspace, tmp_path):

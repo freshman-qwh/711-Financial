@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import date as calendar_date
 import hashlib
 import json
@@ -9,7 +10,9 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 from typing import Any
+from unicodedata import normalize
 
+from .importing import VOUCHER_SUFFIXES
 from .models import (
     AMOUNT_MODES, ATTACHMENT_ROLES, MAX_CENTS, Attachment, Batch, CATEGORIES, Expense, Snapshot, STATUSES, Trip, voucher_total_cents,
 )
@@ -69,13 +72,23 @@ CREATE TABLE IF NOT EXISTS settings (
 PRAGMA user_version = 3;
 """
 
-_SUFFIXES = {".pdf", ".jpg", ".jpeg", ".png"}
 _TABLE_LABELS = {"batches": "批次", "trips": "行程", "expenses": "费用", "attachments": "凭证"}
 _EXPENSE_FIELDS = {"category", "title", "date", "amount_cents", "status", "trip_id", "kind", "notes", "amount_mode"}
 _ATTACHMENT_FIELDS = {
     "category", "expense_id", "trip_id", "kind", "amount_cents", "invoice_number", "recognition", "amount_role",
 }
 _VOUCHER_FIELDS = {"kind", "amount_cents", "invoice_number", "amount_role"}
+
+
+@dataclass(frozen=True, slots=True)
+class PendingExpenseDraft:
+    category: str
+    title: str
+    date: str
+    kind: str
+    attachments: tuple[Attachment, ...]
+    trip_id: int | None = None
+    notes: str = ""
 
 
 def _text(value: str, label: str, *, required: bool = False) -> str:
@@ -393,9 +406,10 @@ class Store:
             return Expense(**dict(self._row("expenses", expense.id)))
 
     def create_expense_with_vouchers(
-        self, batch_id: int, category: str, vouchers: dict[int, dict[str, Any]], **fields: Any,
+        self, batch_id: int, category: str, vouchers: dict[int, dict[str, Any]], *,
+        pending_ocr_ids: Collection[int] | None = None, **fields: Any,
     ) -> Expense:
-        """Create, attach and save a new expense without leaving an intermediate draft."""
+        """Create the expense and vouchers together, checking confirmation if OCR IDs are supplied."""
         with self._transaction():
             self._ungrouped_rows(batch_id, category, vouchers)
             expense = self.create_expense(batch_id, category)
@@ -405,18 +419,87 @@ class Store:
                     id, reconcile=False, expense_id=expense.id, trip_id=None, **voucher_fields,
                 )
             fields.setdefault("amount_mode", "vouchers" if vouchers and fields.get("amount_cents") is None else "manual")
-            return self.update_expense(expense.id, **fields)
+            return self._save_expense_fields(expense.id, fields, pending_ocr_ids)
+
+    def create_pending_expenses(
+        self, batch_id: int, drafts: Iterable[PendingExpenseDraft], *, discard_duplicates: Iterable[Attachment] = (),
+    ) -> tuple[Expense, ...]:
+        """Apply the selected groups and remove explicitly discarded loose copies in one transaction."""
+        created = []
+        discarded_blobs = []
+        with self._transaction():
+            for draft in drafts:
+                attachments = {item.id: item for item in draft.attachments}
+                rows = self._ungrouped_rows(batch_id, draft.category, attachments)
+                if not rows:
+                    raise ValueError("项目未包含待整理附件。")
+                if any(row["trip_id"] is not None for row in rows):
+                    raise ValueError("附件已关联行程，请刷新智能归组建议。")
+                if any(row["sha256"] != attachments[row["id"]].sha256 for row in rows):
+                    raise ValueError("附件已变更，请刷新智能归组建议。")
+                vouchers = {item.id: dict(kind=item.kind, amount_cents=item.amount_cents, invoice_number=item.invoice_number,
+                                          amount_role=item.amount_role) for item in attachments.values()}
+                created.append(self.create_expense_with_vouchers(
+                    batch_id, draft.category, vouchers, title=draft.title, date=draft.date,
+                    kind=draft.kind, notes=draft.notes, trip_id=draft.trip_id, status="pending", amount_mode="vouchers",
+                ))
+            for item in discard_duplicates:
+                row = self._row("attachments", item.id)
+                if (row["batch_id"] != batch_id or row["sha256"] != item.sha256
+                        or row["expense_id"] is not None or row["trip_id"] is not None):
+                    raise ValueError("待移除的重复散页已变更或已归属，请刷新智能归组建议。")
+                discarded_blobs.append(row["blob_name"])
+                self._delete_attachment_row(row)
+        if discarded_blobs and not self._db.in_transaction:
+            # A failed blob sweep must not turn a committed batch edit into a reported failure.
+            with suppress(sqlite3.Error):
+                self._remove_unused_blobs(discarded_blobs)
+        return tuple(created)
 
     def save_expense_with_vouchers(
-        self, expense_id: int, vouchers: dict[int, dict[str, Any]], **fields: Any,
+        self, expense_id: int, vouchers: dict[int, dict[str, Any]], *,
+        pending_ocr_ids: Collection[int] | None = None, **fields: Any,
     ) -> Expense:
-        """Save voucher fields and the expense together or roll back both."""
+        """Save both parts together, checking confirmation if OCR IDs are supplied."""
         with self._transaction():
             for id, values in vouchers.items():
                 if self._row("attachments", id)["expense_id"] != expense_id:
                     raise ValueError("凭证已移出此费用，请重新核对")
                 self.update_attachment(id, **self._voucher_fields(values))
-            return self.update_expense(expense_id, **fields)
+            return self._save_expense_fields(expense_id, fields, pending_ocr_ids)
+
+    def _save_expense_fields(
+        self, expense_id: int, fields: dict[str, Any], pending_ocr_ids: Collection[int] | None,
+    ) -> Expense:
+        if pending_ocr_ids is not None and fields.get("status") == "included":
+            self._validate_confirmation(expense_id, fields, pending_ocr_ids)
+        return self.update_expense(expense_id, **fields)
+
+    def _validate_confirmation(
+        self, expense_id: int, fields: dict[str, Any], pending_ocr_ids: Collection[int],
+    ) -> None:
+        expense = self._row("expenses", expense_id)
+        if fields.get("category", expense["category"]) == "差旅" and fields.get("trip_id", expense["trip_id"]) is None:
+            raise ValueError("请为这个差旅项目选择或新建行程。")
+        rows = self._expense_voucher_rows(expense_id)
+        waiting = [row["original_name"] for row in rows if row["id"] in pending_ocr_ids]
+        if waiting:
+            raise ValueError(f"附件仍在识别中（{'、'.join(waiting)}），请等待识别完成。")
+
+        amounts_by_number = {}
+        for row in rows:
+            number = "".join(normalize("NFKC", row["invoice_number"]).split()).upper()
+            if row["kind"] not in ("发票", "") or not number or row["amount_role"] == "supporting":
+                continue
+            cents = row["amount_cents"]
+            if cents is not None and amounts_by_number.setdefault(number, cents) != cents:
+                raise ValueError(f"同一发票号码 {number} 对应的附件金额不一致，请核对附件。")
+
+        if fields.get("amount_mode", expense["amount_mode"]) == "legacy":
+            total = voucher_total_cents(dict(row) for row in rows)
+            claim = fields.get("amount_cents", expense["amount_cents"])
+            if total is not None and claim is not None and total != claim:
+                raise ValueError("申报金额与附件合计不一致，请选择「按附件合计」或「保留申报金额」。")
 
     @staticmethod
     def _voucher_fields(values: dict[str, Any]) -> dict[str, Any]:
@@ -425,11 +508,14 @@ class Store:
             raise ValueError("凭证修改包含未知字段")
         return fields
 
+    def _expense_voucher_rows(self, expense_id: int) -> list[sqlite3.Row]:
+        return self._db.execute(
+            "SELECT id, original_name, kind, amount_cents, invoice_number, amount_role "
+            "FROM attachments WHERE expense_id = ? ORDER BY id", (expense_id,),
+        ).fetchall()
+
     def _expense_voucher_total(self, expense_id: int) -> int | None:
-        rows = self._db.execute(
-            "SELECT kind, amount_cents, invoice_number, amount_role FROM attachments WHERE expense_id = ?", (expense_id,),
-        )
-        return voucher_total_cents(dict(row) for row in rows)
+        return voucher_total_cents(dict(row) for row in self._expense_voucher_rows(expense_id))
 
     def _promote_matching_legacy(self, *expense_ids: int | None) -> None:
         for expense_id in dict.fromkeys(expense_ids):
@@ -469,7 +555,7 @@ class Store:
     ) -> tuple[Attachment, bool]:
         source = Path(source)
         suffix = source.suffix.lower()
-        if suffix not in _SUFFIXES:
+        if suffix not in VOUCHER_SUFFIXES:
             raise ValueError("请选择 PDF、JPG 或 PNG 文件")
         self._row("batches", batch_id)
         category = self._attachment_category(batch_id, category, expense_id, None)
@@ -560,10 +646,13 @@ class Store:
     def remove_attachment(self, id: int) -> None:
         with self._transaction():
             row = self._row("attachments", id)
-            self._promote_matching_legacy(row["expense_id"])
-            self._db.execute("DELETE FROM attachments WHERE id = ?", (id,))
-            self._reconcile_expense_vouchers(row["expense_id"])
+            self._delete_attachment_row(row)
         self._remove_unused_blobs([row["blob_name"]])
+
+    def _delete_attachment_row(self, row: sqlite3.Row) -> None:
+        self._promote_matching_legacy(row["expense_id"])
+        self._db.execute("DELETE FROM attachments WHERE id = ?", (row["id"],))
+        self._reconcile_expense_vouchers(row["expense_id"])
 
     def _remove_unused_blobs(self, names: Iterable[str]) -> None:
         # Only remove an app-owned blob after committing the row removal and

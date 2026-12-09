@@ -3,7 +3,7 @@ import time
 
 from PySide6.QtCore import QDate, QEvent, QPoint, QPointF, QTimer, Qt
 from PySide6.QtGui import QWheelEvent
-from PySide6.QtWidgets import QCalendarWidget, QComboBox, QDialog, QLineEdit, QPushButton, QWidget
+from PySide6.QtWidgets import QCalendarWidget, QComboBox, QDialog, QLabel, QLineEdit, QPushButton, QWidget
 
 from reimbursement import ui
 from reimbursement.exporter import build_plan
@@ -74,20 +74,30 @@ def test_selected_material_can_be_confirmed_without_separate_voucher_save(qt, tm
     warnings = []
     monkeypatch.setattr(window, "warn", warnings.append)
     try:
+        window.show()
+        assert window.welcome_start.isVisible()
+        assert not window.workbench_page.isVisible()
         batch = store.create_batch("测试人", "测试组", "2026-11-10")
+        window.reload_batches(batch.id)
+        assert not window.welcome_start.isVisible()
+        assert window.first_steps.isVisible()
+        assert "先添加附件" in window.first_steps_title.text()
         item, _ = store.import_file(batch.id, "日常", source)
         store.update_attachment(item.id, recognition={
             "kind": "发票", "invoice_number": "12345678901234567890",
             "total_cents": 43338, "invoice_date": "2026-08-24",
         })
-        window.reload_batches(batch.id)
+        window.refresh()
+        assert window.first_steps.isVisible()
+        assert "附件归入一个报销项目" in window.first_steps_title.text()
         lane = window.lanes["日常"]
         lane.setCurrentItem(lane.topLevelItem(0))
-        window.show()
         window.activateWindow()
         qt.processEvents()
+        assert window.new_expense_button.property("hasMaterials")
         click_button(qt, window, "新建报销项目")
         qt.processEvents()
+        assert not window.first_steps.isVisible()
         assert window.expense_inputs[0].hasFocus()
         assert window.form_panel.property("creating") and window.entry_hint.isVisible()
         window.resize(940, 600)
@@ -98,21 +108,27 @@ def test_selected_material_can_be_confirmed_without_separate_voucher_save(qt, tm
         assert "待整理附件 1 份" in window.progress_label.text()
         assert not store.snapshot(batch.id).expenses
         click_button(qt, window, "取消新建")
+        assert window.first_steps.isVisible()
         assert not window.form_panel.property("creating") and window.entry_hint.isHidden()
         assert window.expense_inputs is None
         assert window.current_attachment.id == item.id
         assert not store.snapshot(batch.id).expenses
         click_button(qt, window, "新建报销项目")
         title, day, amount = window.expense_inputs
-        assert not day.text()  # An invoice date is not an expense date.
+        assert day.text() == "2026-08-24"
+        source_note = next(label for label in window.project_scroll.findChildren(QLabel)
+                           if label.accessibleName() == "发生日期来源")
+        assert "发票开票日" in source_note.text()
         assert amount.text() == "433.38"
         title.setText("购物")
+        day.setText("")
         click_button(qt, window, "确认并计入")
         assert len(warnings) == 1
         assert store.snapshot(batch.id).attachments[0].invoice_number == ""
         day.setText("2026-08-24")
         click_button(qt, window, "确认并计入")
         saved = store.snapshot(batch.id)
+        assert not window.first_steps.isVisible()
         assert not window.form_panel.property("creating")
         assert saved.attachments[0].invoice_number == "12345678901234567890"
         assert saved.expenses[0].status == "included"

@@ -7,6 +7,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from reimbursement import recognition
+from reimbursement.models import voucher_total_cents
 from reimbursement.recognition import parse_pages, recognize, render_preview
 
 
@@ -130,6 +131,89 @@ def test_payment_does_not_become_an_invoice_gross_or_expense_date() -> None:
     assert result["order_number"] == "123ABC987654321"
 
 
+@pytest.mark.parametrize("label", ["乘车日", "发车日", "入住日", "成交日期", "订单日期", "下单日期", "发车日期"])
+def test_recognition_reads_explicit_business_date_labels(label):
+    result = parse_pages([(1, f"{label}：2026-10-21\n开票日期：2026-10-25")])
+    assert result["expense_date"] == "2026-10-21"
+    assert label in result["evidence"]["expense_date"]["text"]
+    assert result["invoice_date"] == "2026-10-25"
+
+
+def test_conflicting_business_dates_preserve_candidates_for_project_review():
+    result = parse_pages([(1, "行程单\n乘车日：2026-10-21\n乘车日：2026-10-20")])
+    assert result["expense_date"] == ""
+    assert result["expense_date_candidates"] == ["2026-10-20", "2026-10-21"]
+    assert result["warnings"] == ["费用日期识别到多个不同值，请核对。"]
+
+
+@pytest.mark.parametrize("passage, expected, evidence", [
+    ("通行日期起：2026-08-04\n通行日期止：2026-08-05", "2026-08-04", "通行日期起"),
+    ("通行日期起 通行日期止\n2026-08-04 2026-08-05", "2026-08-04", "通行日期起"),
+    ("出口时间：2026-08-05 00:28\n入口时间：2026-08-04 23:56", "2026-08-04", "入口时间"),
+    ("2026-08-04 23:56 入口\n2026-08-05 00:28 出口", "2026-08-04", "入口"),
+    ("2026-08-04 23:56 入口：北京收费站\n2026-08-05 00:28 出口：廊坊收费站", "2026-08-04", "入口"),
+    ("入口：2026-08-04 23:56\n出口：2026-08-05 00:28", "2026-08-04", "入口"),
+    ("通行：2026-08-04 23:56", "2026-08-04", "通行"),
+    ("出口：2026-08-05 00:28", "2026-08-05", "出口"),
+])
+def test_toll_invoice_uses_passage_date_evidence(passage, expected, evidence):
+    result = parse_pages([(1, f"收费公路通行费电子发票\n开票日期：2026-08-12\n{passage}")])
+    assert result["expense_date"] == expected
+    assert result["invoice_date"] == "2026-08-12"
+    assert evidence in result["evidence"]["expense_date"]["text"]
+    assert "expense_date_candidates" not in result
+
+
+def test_toll_overnight_passage_does_not_conflict_across_pages():
+    result = parse_pages([
+        (1, "收费公路通行费电子发票\n出口时间：2026-08-05 00:28"),
+        (2, "收费公路通行费\n入口时间：2026-08-04 23:56"),
+    ])
+    assert result["expense_date"] == "2026-08-04"
+    assert "expense_date_candidates" not in result
+
+
+@pytest.mark.parametrize("receipt", [
+    "电子发票\n开票日期：2026-08-12\n入口时间：2026-08-04 23:56",
+    "收费公路通行费电子发票\n开票日期：2026-08-12\n入口：2026-08-04",
+    "收费公路通行费电子发票\n开票日期：2026-08-12\n入口：东站",
+])
+def test_toll_date_fallback_does_not_reuse_unrelated_dates(receipt):
+    result = parse_pages([(1, receipt)])
+    assert result["expense_date"] == ""
+    assert result["invoice_date"] == "2026-08-12"
+
+
+@pytest.mark.parametrize("flight, evidence", [
+    ("乘机日期：2026-08-04", "乘机日期"),
+    ("航班日期：2026年8月4日", "航班日期"),
+    ("日期\n2026-08-04", "日期"),
+    ("CAN PEK CZ3100 2026-08-04 08:45", "航班行"),
+    ("2026年8月4日 上海 北京 CA1832 08:45", "航班行"),
+])
+def test_aviation_itinerary_separates_flight_and_issue_dates(flight, evidence):
+    result = parse_pages([(1, f"航空运输电子客票行程单\n填开日期：2026年8月12日\n{flight}")])
+    assert result["expense_date"] == "2026-08-04"
+    assert result["invoice_date"] == "2026-08-12"
+    assert evidence in result["evidence"]["expense_date"]["text"]
+
+
+def test_multiple_aviation_segments_keep_distinct_flight_dates_for_review():
+    result = parse_pages([(1, "航空运输电子客票行程单\nCZ3100 2026-08-04\nCZ3101 2026年8月6日")])
+    assert result["expense_date"] == ""
+    assert result["expense_date_candidates"] == ["2026-08-04", "2026-08-06"]
+
+
+@pytest.mark.parametrize("receipt", [
+    "电子发票\n日期：2026-08-04\nCA1832 2026-08-04",
+    "航空运输电子客票行程单\n航班号：CA1832 开票日期：2026-08-12",
+    "航空运输电子客票行程单\n填开\n日期：2026-08-12",
+    "航空运输电子客票行程单\n证件号：ET1234 2026-08-12",
+])
+def test_aviation_fallback_requires_flight_context_and_excludes_issue_metadata(receipt):
+    assert parse_pages([(1, receipt)])["expense_date"] == ""
+
+
 def test_conflicting_totals_remain_for_review_and_tax_rate_is_not_tax() -> None:
     result = parse_pages(
         [
@@ -141,6 +225,17 @@ def test_conflicting_totals_remain_for_review_and_tax_rate_is_not_tax() -> None:
     assert result["tax_cents"] is None
     assert result["invoice_date"] == ""
     assert any("多个" in warning for warning in result["warnings"])
+
+
+@pytest.mark.parametrize("amount_line, expected", [
+    ("￥864>", 86400),
+    ("1288.80＞  ", 128880),
+    ("864>123456789", None),
+])
+def test_issued_flight_order_amount_can_end_in_details_chevron(amount_line, expected):
+    result = parse_pages([(1, f"订单详情\n已出票\n{amount_line}\n订单号：123456789")])
+    assert result["kind"] == "订单"
+    assert result["total_cents"] == expected
 
 
 def test_preview_pdf_reports_count_and_rejects_invalid_page(tmp_path) -> None:
@@ -315,13 +410,109 @@ def test_missing_invoice_total_triggers_full_page_ocr_without_overwriting_metada
 def test_aviation_invoice_and_combined_taxi_document_classification():
     flight = parse_pages([(1, "电子发票（航空运输电子客票行程单）\n票价 CNY 300.00\n合计 CNY 390.00")])
     assert (flight["kind"], flight["total_cents"]) == ("发票", 39000)
+    assert "document_kinds" not in flight
     combined = parse_pages([(1, "电子发票\n价税合计 ¥36.00"), (2, "滴滴行程单\n费用合计 ¥36.00")])
     assert (combined["kind"], combined["total_cents"]) == ("发票", 3600)
+    assert combined["document_kinds"] == ["发票", "行程单"]
     assert not any("凭证类型" in warning for warning in combined["warnings"])
     conflict = parse_pages([(1, "电子发票\n价税合计 ¥36.00"), (2, "行程单\n费用合计 ¥38.00")])
     assert conflict["total_cents"] is None
     verification = parse_pages([(1, "电子发票\n当日查验次数：第1次\n查验时间：2026-11-11\n价税合计 ¥36.00")])
     assert verification["kind"] == "发票核验"
+
+
+def test_combined_document_keeps_recognized_supporting_pages():
+    combined = parse_pages([
+        (1, "滴滴行程单\n费用合计 ¥36.00"),
+        (2, "电子发票\n价税合计 ¥36.00"),
+        (3, "付款记录\n付款金额 ¥36.00"),
+        (4, "报销说明"),
+    ])
+    assert combined["kind"] == "发票"
+    assert combined["document_kinds"] == ["发票", "行程单", "支付记录", "说明"]
+    assert combined["warnings"] == []
+
+
+@pytest.mark.parametrize("heading", ["滴滴网约车行程单", "滴滴出行行程单（乘客）"])
+def test_combined_document_requires_a_separate_itinerary_heading_on_the_invoice_page(heading):
+    combined = parse_pages([(1, f"电子发票\n价税合计 ¥36.00\n{heading}\n乘车日2026-10-21")])
+    assert combined["document_kinds"] == ["发票", "行程单"]
+    invoice = parse_pages([(1, f"电子发票\n价税合计 ¥36.00\n报销时请同时提交{heading}\n行程单（请另附）")])
+    assert "document_kinds" not in invoice
+
+
+@pytest.mark.parametrize("text, title", [
+    ("滴滴\n货运", ""),
+    ("高德 地图", ""),
+    ("高德地图打车", "打车"),
+    ("高德行程单\n通行日期：2026-08-04", "过路费"),
+    ("滴滴行程单\n下车地点：某某酒店", "打车"),
+    ("铁路电子客票\n备注：某某酒店附近", "火车票"),
+    ("电子发票\n某某宾馆", "住宿"),
+    ("电子发票\n某某民宿", "住宿"),
+    ("电子发票\n某某客栈", "住宿"),
+])
+def test_recognition_keeps_precise_taxi_and_toll_titles(text, title):
+    assert parse_pages([(1, text)])["title"] == title
+
+
+@pytest.mark.parametrize("amount_line, expected", [("￥450", 45000), ("¥451.00", None)])
+def test_order_reconciles_paid_price_with_amount_before_label(amount_line, expected):
+    result = parse_pages([(1, f"订单信息共7项\n实付价¥450价格明细>\n{amount_line}\n实付款")])
+    assert result["kind"] == "订单"
+    assert result["paid_cents"] == expected
+    assert result["warnings"] == ([] if expected is not None else ["实付金额识别到多个不同值，请核对。"])
+
+
+@pytest.mark.parametrize("amount_text, expected", [
+    ("¥450\n实付款", 45000),
+    ("商品金额¥450\n实付款", None),
+    ("¥450\n运费\n实付款", None),
+    ("¥450\n实付款说明", None),
+])
+def test_amount_before_paid_label_requires_two_adjacent_standalone_lines(amount_text, expected):
+    result = parse_pages([(1, f"订单信息共7项\n{amount_text}")])
+    assert result["paid_cents"] == expected
+
+
+def test_shopping_settlement_uses_order_type_before_payment_time():
+    text = (
+        "购物结算\n付款时间：2025-12-01\n商品总价¥500\n运费¥10\n优惠¥60\n"
+        "实付款¥450\n成交时间：2025-11-30"
+    )
+    result = parse_pages([(1, text)])
+    assert (result["kind"], result["title"], result["paid_cents"]) == ("订单", "采购", 45000)
+    assert (result["expense_date"], result["payment_date"]) == ("2025-11-30", "2025-12-01")
+
+
+@pytest.mark.parametrize("method", ["支付方式", "付款方式"])
+def test_wallet_details_with_either_payment_method_label_keep_single_debit(method):
+    text = f"账单详情\n-984.00\n交易成功\n支付时间\n2025-12-01\n{method}\n银行卡\n交易详情"
+    result = parse_pages([(1, text)])
+    assert (result["kind"], result["charged_cents"], result["paid_cents"]) == ("支付记录", 98400, 98400)
+    assert result["payment_date"] == "2025-12-01"
+
+    context = parse_pages([(1, f"账单详情\n-984.00\n交易成功\n{method}\n商品总价\n优惠")])
+    assert (context["kind"], context["paid_cents"]) == ("支付记录", 98400)
+
+    no_context = parse_pages([(1, f"付款时间：2025-12-01\n-984.00\n{method}")])
+    assert no_context["charged_cents"] is no_context["paid_cents"] is None
+
+
+def test_waybill_details_do_not_double_count_official_shipping_invoice():
+    details = parse_pages([(1, "电子发票 — 运单明细\n运单号\n运单金额\n发票号码：12345678901234567890")])
+    invoice = parse_pages([(
+        1,
+        "顺丰电子发票\n发票号码：12345678901234567890\n开票日期：2025-12-01\n"
+        "价税合计(小写)¥53.20\n备注：运单明细另附，运单号123456789，运单金额53.20",
+    )])
+    assert details["kind"] == "运单明细"
+    assert invoice["kind"] == "发票"
+    assert invoice["total_cents"] == 5320
+    assert voucher_total_cents([
+        {"kind": details["kind"], "amount_cents": 1200, "invoice_number": details["invoice_number"]},
+        {"kind": invoice["kind"], "amount_cents": invoice["total_cents"], "invoice_number": invoice["invoice_number"]},
+    ]) == 5320
 
 
 def test_order_and_wallet_features_not_filename_or_invoice_links():
@@ -333,8 +524,9 @@ def test_order_and_wallet_features_not_filename_or_invoice_links():
     assert income["paid_cents"] is None
 
 
-def test_refund_is_deduplicated_with_net_and_original_evidence():
-    text = "交易详情\n-500.00\n当前状态\n已退款(¥20.00)\n退款记录\n已退款¥20.00\n支付方式\n零钱"
+@pytest.mark.parametrize("method", ["支付方式", "付款方式"])
+def test_refund_is_deduplicated_with_net_and_original_evidence(method):
+    text = f"交易详情\n-500.00\n当前状态\n已退款(¥20.00)\n退款记录\n已退款¥20.00\n{method}\n零钱"
     result = parse_pages([(1, text)])
     assert (result["charged_cents"], result["refund_cents"], result["paid_cents"]) == (50000, 2000, 48000)
     assert "500.00" in result["evidence"]["paid_cents"]["text"]

@@ -1,3 +1,5 @@
+from collections import OrderedDict
+from dataclasses import replace
 from datetime import date
 from functools import partial
 import json
@@ -5,79 +7,128 @@ import os
 from pathlib import Path
 from sqlite3 import Error as DatabaseError
 
-from PySide6.QtCore import QByteArray, QDate, QEvent, QMimeData, QObject, QRunnable, QThreadPool, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtCore import QByteArray, QDate, QEvent, QMimeData, QObject, QPointF, QRect, QRunnable, QThreadPool, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QDrag, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPixmap, QPolygonF, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCalendarWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QStyle, QStyleOptionComboBox, QTabWidget, QTextBrowser, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .exporter import WORKBOOK_NAME, build_plan, export_plan
+from .export_completion import show_export_completed
+from .exporter import WORKBOOK_NAME, build_plan, export_plan, is_existing_combined_pdf, preview_expense_files
+from .field_suggestions import suggest_expense_fields, suggest_expense_title
+from .grouping import suggest_groups
+from .grouping_dialog import GroupingDialog
+from .importing import scan_import_paths
 from .models import CATEGORIES, EXPENSE_KINDS, KINDS, STATUS_LABELS, Expense, money, parse_cents, voucher_total_cents
+from .preview_text import extract_preview_text
 from .recognition import PREVIEW_MAX_ZOOM_SIDE, recognize, render_preview
+from .store import PendingExpenseDraft
 
 MIME = "application/x-reimbursement-items"
 KEY = Qt.ItemDataRole.UserRole
 PROJECT_STATUS_LABELS = {**STATUS_LABELS, "archived": "仅附材料"}
 
 STYLE = """
-QMainWindow, QWidget#workspace { background: #f4f6f9; color: #203048; }
-QWidget { font-size: 13px; }
-QDialog { background: #f4f6f9; }
-QLabel { background: transparent; color: #203048; }
-QLabel#headline { font-size: 22px; font-weight: 700; color: #142640; }
-QLabel#heading { font-size: 16px; font-weight: 650; color: #1e3551; }
-QLabel#total { font-size: 22px; font-weight: 700; color: #1c4873; }
-QLabel#laneTotal { font-size: 15px; font-weight: 600; color: #1c4873; }
-QLabel#sectionTitle { font-weight: 600; color: #1e3551; }
-QLabel#muted { color: #4a6078; }
-QFrame#panel { background: #ffffff; border: 1px solid #dbe3ed; border-radius: 9px; }
-QFrame#tripCard { background: #edf4fc; border: 1px solid #cbdced; border-radius: 6px; }
-QTreeWidget#trips { background: white; border: 0; color: #203048; }
+QMainWindow, QWidget#workspace, QDialog { background: #edf2f8; }
+QWidget { font-size: 13px; color: #172b45; }
+QLabel { background: transparent; }
+QLabel#headline { font-size: 21px; font-weight: 700; }
+QLabel#heading { font-size: 17px; font-weight: 700; }
+QLabel#total { font-size: 25px; font-weight: 700; color: #123f81; }
+QLabel#laneTotal { font-size: 16px; font-weight: 600; color: #123f81; }
+QLabel#sectionTitle { font-weight: 700; }
+QLabel#muted { color: #42566e; }
+QFrame#panel { background: #ffffff; border: 1px solid #cbd7e5; border-radius: 9px; }
+QFrame#tripCard { background: #edf4ff; border: 1px solid #a3bce0; border-radius: 6px; }
+QFrame#welcomeHero { background: #142d50; border-radius: 14px; }
+QLabel#welcomeTitle { font-size: 34px; font-weight: 700; color: #ffffff; }
+QLabel#welcomeCopy { font-size: 16px; color: #e0eafb; }
+QPushButton#welcomeStart {
+    background: #b9d6ff; color: #102b54; border-color: #b9d6ff;
+    font-size: 16px; font-weight: 700; padding: 10px 26px;
+}
+QPushButton#welcomeStart:hover { background: #d7e7ff; }
+QPushButton#welcomeStart:pressed { background: #9ac1fa; }
+QPushButton#welcomeStart:focus { border-color: #142d50; }
+QLabel#exampleTitle { font-size: 23px; font-weight: 700; }
+QLabel#exampleAmount { font-size: 24px; font-weight: 700; color: #1552bd; }
+QLabel#exampleTotal { color: #123f81; font-weight: 700; }
+QFrame#firstSteps { background: #e3eeff; border: 1px solid #a3bce0; border-radius: 7px; }
+QLabel#guideTitle { font-size: 14px; font-weight: 700; color: #123f81; }
+QLabel#guideCopy { color: #294765; }
+QLabel#detailStatus { font-weight: 700; padding: 3px 8px; border-radius: 5px; }
+QLabel#detailStatus[state="included"] { color: #115c3b; background: #e0f3e8; }
+QLabel#detailStatus[state="pending"] { color: #754700; background: #fff0cf; }
+QLabel#detailStatus[state="unassigned"], QLabel#detailStatus[state="archived"] {
+    color: #324f70; background: #e5edf7;
+}
+QTreeWidget#trips { background: #ffffff; border: 0; }
 QTreeWidget#trips::item { padding: 4px; }
-QTreeWidget#trips::item:selected { background: #dcecff; color: #183952; }
-QTreeWidget#trips QHeaderView::section { background: #f4f7fb; border: 0; padding: 4px; color: #4a6078; }
+QTreeWidget#trips::item:selected { background: #cfe2ff; color: #102c57; }
+QHeaderView::section { background: #eaf0f8; border: 0; padding: 4px; color: #42566e; font-weight: 600; }
 QPushButton, QComboBox, QLineEdit {
-    background: #fff; color: #1e3551; border: 1px solid #ccd8e6;
+    background: #ffffff; color: #172b45; border: 1px solid #8095ad;
     border-radius: 5px; padding: 5px 9px; min-height: 20px;
 }
-QPushButton:hover { background: #eef4fa; border-color: #7f9dbb; }
-QPushButton[major="true"] { font-size: 14px; padding: 8px 12px; min-height: 22px; }
-QPushButton:focus, QComboBox:focus, QLineEdit:focus { border: 1px solid #4274a4; }
-QPushButton:disabled { color: #6f8195; background: #edf1f6; }
-QPushButton#primary { color: #fff; background: #1c4873; border-color: #1c4873; font-weight: 600; }
-QPushButton#primary:hover { background: #255d90; }
-QPushButton#primary:disabled { color: #6f8195; background: #edf1f6; border-color: #ccd8e6; }
-QListWidget { background: #fff; color: #203048; border: 0; outline: none; }
-QListWidget::item { padding: 7px; border-bottom: 1px solid #e7ecf2; }
-QListWidget::item:selected { background: #dcecff; color: #183952; }
-QTreeWidget#lane { background: #fff; color: #203048; border: 0; outline: none; }
-QTreeWidget#lane::item { padding: 6px 3px; border-bottom: 1px solid #e7ecf2; }
-QTreeWidget#lane::item:selected { background: #dcecff; color: #183952; }
-QScrollArea { border: 0; background: #fff; }
-QWidget#formContent { background: #fff; }
-QLabel#previewImage { background: #f4f6f9; color: #617187; padding: 8px; }
-QMenu { background: #fff; color: #203048; border: 1px solid #ccd8e6; padding: 4px; }
+QLineEdit { placeholder-text-color: #485f77; selection-color: #ffffff; selection-background-color: #1552bd; }
+NoWheelComboBox { padding-right: 24px; }
+NoWheelComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; width: 20px; border: 0; }
+QPushButton:hover, QComboBox:hover { background: #eaf2ff; border-color: #1552bd; }
+QPushButton:pressed, QPushButton#previewTextMode:checked { background: #d5e6ff; border-color: #1552bd; }
+QPushButton[major="true"] { font-size: 14px; font-weight: 600; padding: 8px 12px; min-height: 22px; }
+QPushButton:focus, QComboBox:focus, QLineEdit:focus { border: 2px solid #1552bd; }
+QPushButton#primary, QPushButton#newExpense[hasMaterials="true"] {
+    color: #ffffff; background: #1552bd; border-color: #1552bd; font-weight: 700;
+}
+QPushButton#primary:hover, QPushButton#newExpense[hasMaterials="true"]:hover {
+    background: #1247a5; border-color: #1247a5;
+}
+QPushButton#primary:pressed, QPushButton#newExpense[hasMaterials="true"]:pressed {
+    background: #0d377f; border-color: #0d377f;
+}
+QPushButton#primary:focus, QPushButton#newExpense[hasMaterials="true"]:focus { border-color: #102c57; }
+QPushButton#primary[waitingForFirstProject="true"]:enabled {
+    color: #123f81; background: #ffffff; border-color: #8095ad; font-weight: 600;
+}
+QPushButton#primary[waitingForFirstProject="true"]:hover { background: #eaf2ff; border-color: #1552bd; }
+QPushButton#primary[waitingForFirstProject="true"]:focus { border-color: #1552bd; }
+QPushButton#addAttachment { color: #123f81; background: #eaf2ff; border-color: #698aba; }
+QPushButton#addAttachment:hover { background: #d5e6ff; border-color: #1552bd; }
+QPushButton:disabled, QPushButton#primary:disabled, QComboBox:disabled {
+    color: #5d6d81; background: #e5ebf2; border-color: #c2cedd;
+}
+QListWidget, QTreeWidget#lane { background: #ffffff; border: 0; }
+QListWidget::item { padding: 7px; border-bottom: 1px solid #dbe4ef; }
+QTreeWidget#lane::item { padding: 6px 3px; border-bottom: 1px solid #dbe4ef; }
+QListWidget::item:selected, QTreeWidget#lane::item:selected { background: #cfe2ff; color: #102c57; }
+QListWidget::item:focus, QTreeWidget#lane::item:focus { border: 1px solid #1552bd; }
+QScrollArea { border: 0; background: #ffffff; }
+QWidget#formContent { background: #ffffff; }
+QLabel#previewImage { background: #edf2f8; color: #42566e; padding: 8px; }
+QMenu { background: #ffffff; border: 1px solid #8095ad; padding: 4px; }
 QMenu::item { padding: 8px 20px; }
-QMenu::item:selected { background: #e5f0fc; }
-QMenu::item:disabled { color: #788797; }
-QMenu::separator { height: 1px; background: #e7ecf2; margin: 4px 8px; }
-QStatusBar { color: #617187; background: #f4f6f9; }
-QTabWidget#details::pane { border: 0; border-top: 1px solid #dbe3ed; }
+QMenu::item:selected { background: #cfe2ff; }
+QMenu::item:disabled { color: #5d6d81; }
+QMenu::separator { height: 1px; background: #cbd7e5; margin: 4px 8px; }
+QStatusBar { color: #42566e; background: #edf2f8; }
+QTabWidget#details::pane { border: 0; border-top: 1px solid #cbd7e5; }
 QTabWidget#details QTabBar::tab {
-    background: #f3f6fa; color: #4a6078; padding: 6px 15px; margin-right: 4px;
+    background: #edf2f8; color: #42566e; padding: 6px 15px; margin-right: 4px;
     border-top-left-radius: 5px; border-top-right-radius: 5px;
 }
 QTabWidget#details QTabBar::tab:selected {
-    background: #e5f0fc; color: #1c4873; border-bottom: 2px solid #4274a4; font-weight: 600;
+    background: #d5e6ff; color: #123f81; border-bottom: 2px solid #1552bd; font-weight: 700;
 }
-QFrame#previewRule { color: #dbe3ed; }
+QPushButton#exportNameJump { color: #123f81; padding: 2px 6px; }
+QFrame#previewRule { color: #cbd7e5; }
 QFrame#projectEditor { border: 3px solid transparent; border-radius: 7px; }
-QFrame#projectEditor[creating="true"] { border-color: #3275b8; }
-QLabel#entryHint { color: #1c4873; background: #eaf3ff; padding: 5px; border-radius: 4px; }
-QWidget#recognitionDetail { background: #f4f7fb; border-radius: 5px; }
+QFrame#projectEditor[creating="true"] { border-color: #1552bd; }
+QLabel#entryHint { color: #123f81; font-weight: 600; background: #e3eeff; padding: 5px; border-radius: 4px; }
+QWidget#recognitionDetail { background: #edf2f8; border-radius: 5px; }
 """
 
 
@@ -111,9 +162,34 @@ def label(text="", style=""):
     return item
 
 
+def set_style_property(widget, name, value):
+    if widget.property(name) != value:
+        widget.setProperty(name, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+
+
 class NoWheelComboBox(QComboBox):
     def wheelEvent(self, event):
         event.ignore()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        arrow = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, option, QStyle.SubControl.SC_ComboBoxArrow, self,
+        ).center()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor("#42566e") if self.isEnabled() else QColor("#5d6d81"))
+        painter.drawPolyline(QPolygonF([
+            QPointF(arrow.x() - 4, arrow.y() - 2),
+            QPointF(arrow.x(), arrow.y() + 2),
+            QPointF(arrow.x() + 4, arrow.y() - 2),
+        ]))
+        painter.end()
 
 
 def choices(items, current=None):
@@ -157,10 +233,13 @@ def clear_widgets(layout):
 class DateField(QWidget):
     """An optional ISO date with manual entry and a calendar."""
 
+    edited = Signal()
+
     def __init__(self, value=""):
         super().__init__()
         self.calendar_dialog = None
         self.entry = edit(value, "YYYY-MM-DD")
+        self.entry.textEdited.connect(lambda _: self.edited.emit())
         self.setFocusProxy(self.entry)
         self.calendar_button = button("日历", self.choose_date)
         self.calendar_button.setAccessibleName("打开日历选择日期")
@@ -189,6 +268,7 @@ class DateField(QWidget):
         calendar.setSelectedDate(selected if selected.isValid() else QDate.currentDate())
 
         def select(value):
+            self.edited.emit()
             self.setText(value.toString(Qt.DateFormat.ISODate))
             dialog.accept()
 
@@ -207,6 +287,61 @@ class DateField(QWidget):
             max(bounds.top(), min(point.y(), bounds.bottom() - dialog.height())),
         )
         dialog.open()
+
+
+class ProjectExportPreview(QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
+        layout.addWidget(label("拟导出文件名", "sectionTitle"))
+        self.summary = label("", "muted")
+        self.summary.setAccessibleName("拟导出文件名")
+        self.details = label("", "muted")
+        self.details.setAccessibleName("完整导出文件名")
+        for item in (self.summary, self.details):
+            item.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.toggle = QPushButton()
+        self.toggle.setCheckable(True)
+        self.toggle.toggled.connect(self.update_details)
+        layout.addWidget(self.summary)
+        layout.addWidget(self.toggle, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.details)
+
+    def update_details(self):
+        self.details.setVisible(self.toggle.isChecked() and bool(self.details.text()))
+
+    def show_files(self, preview):
+        existing = {item.id for item in preview.taxi_merge.existing}
+        names = []
+        for output in preview.files:
+            name = Path(output.relative_path).name
+            if any(item.id in existing for item in output.attachments):
+                name += "（已有合并件）"
+            names.append(name)
+
+        merged = next((output for output in preview.merged_files if len(output.attachments) == 2), None)
+        if merged:
+            invoice, itinerary = preview.taxi_merge.page_counts
+            invoice_pages = "第 1 页" if invoice == 1 else f"第 1–{invoice} 页"
+            itinerary_pages = f"第 {invoice + 1} 页" if itinerary == 1 else f"第 {invoice + 1}–{invoice + itinerary} 页"
+            summary = [Path(merged.relative_path).name, f"导出勾选合并时 · 发票{invoice_pages} + 行程单{itinerary_pages}"]
+            details = names
+            toggle_text = "分开导出的文件名"
+        else:
+            summary = names[:2]
+            # Keep the merge status visible even when the combined PDF is below the fold.
+            if existing and not any("（已有合并件）" in name for name in summary):
+                summary = ["已有合并件 · 保留原 PDF", *summary]
+            details = names[2:]
+            toggle_text = f"其余 {len(details)} 个文件名"
+        self.summary.setText("\n".join(summary))
+        self.details.setText("\n".join(details))
+        self.toggle.setText(toggle_text)
+        self.toggle.setVisible(bool(details))
+        self.update_details()
+        self.setVisible(bool(names))
 
 
 def form_dialog(parent, title, rows):
@@ -317,10 +452,19 @@ class Lane(QTreeWidget):
         drag.exec(Qt.DropAction.MoveAction)
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls() or event.mimeData().hasFormat(MIME):
-            if not self.viewport().styleSheet():
-                self.viewport().setStyleSheet("background-color: #eaf4ff;")
+        mime = event.mimeData()
+        if mime.hasUrls():
+            if not event.possibleActions() & Qt.DropAction.CopyAction:
+                event.ignore()
+                return
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        elif mime.hasFormat(MIME):
             event.acceptProposedAction()
+        else:
+            return
+        if not self.viewport().styleSheet():
+            self.viewport().setStyleSheet("background-color: #eaf4ff;")
 
     dragMoveEvent = dragEnterEvent
 
@@ -331,19 +475,25 @@ class Lane(QTreeWidget):
     def dropEvent(self, event):
         self.viewport().setStyleSheet("")
         row = self.itemAt(event.position().toPoint())
-        if row is not None and row.parent() is not None:
-            row = row.parent()
-        target = row.data(0, KEY) if row is not None else None
         mime = event.mimeData()
         if mime.hasUrls():
+            if not event.possibleActions() & Qt.DropAction.CopyAction:
+                event.ignore()
+                return
             files = [Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()]
+            target = row.data(0, KEY) if row is not None and row.parent() is None else None
+            if target is not None and target[0] != "expense":
+                target = None
             self.dropped_files.emit(self.category, files, target)
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
         elif mime.hasFormat(MIME):
+            if row is not None and row.parent() is not None:
+                row = row.parent()
+            target = row.data(0, KEY) if row is not None else None
             keys = json.loads(bytes(mime.data(MIME)))
             self.dropped_items.emit(self.category, keys, target)
-        else:
-            return
-        event.acceptProposedAction()
+            event.acceptProposedAction()
 
 
 def status_icon(mark, color):
@@ -357,37 +507,147 @@ def status_icon(mark, color):
     return QIcon(pixmap)
 
 
+class PreviewImage(QLabel):
+    def __init__(self):
+        super().__init__(objectName="previewImage")
+        self.highlight = ()
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setWordWrap(True)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setAccessibleName("附件原件预览")
+
+    def pixmap_rect(self):
+        pixmap = self.pixmap()
+        if pixmap.isNull():
+            return QRect()
+        margin = self.margin()
+        contents = self.contentsRect().adjusted(margin, margin, -margin, -margin)
+        return QStyle.alignedRect(self.layoutDirection(), self.alignment(), pixmap.deviceIndependentSize().toSize(), contents)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.highlight:
+            return
+        rect = self.pixmap_rect()
+        painter = QPainter(self)
+        painter.setClipRect(rect.intersected(self.contentsRect()))
+        painter.translate(rect.x(), rect.y())
+        painter.scale(rect.width(), rect.height())
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(39, 111, 223, 96))
+        for polygon in self.highlight:
+            painter.drawPolygon(polygon)
+        painter.end()
+
+
 class Preview(QScrollArea):
     zoom_changed = Signal()
     detail_requested = Signal()
     expand_requested = Signal()
+    selection_changed = Signal(bool)
     MIN_ZOOM = 0.05
     MAX_ZOOM = 2.0
 
     def __init__(self):
         super().__init__()
-        self.setWidgetResizable(True)
-        self.image = QLabel(objectName="previewImage")
-        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image.setWordWrap(True)
-        self.setWidget(self.image)
-        self.image.installEventFilter(self)
-        self.viewport().installEventFilter(self)
-        self.setToolTip("双击预览放大查看")
+        self.image = PreviewImage()
         self.pixmap = QPixmap()
         self.base_width = 0
         self.zoom = None
         self.detail_pending = False
-        self.setMinimumHeight(80)
+        self.text_mode = False
+        self.page_text = None
+        self.text_shapes = ()
+        self.selection = None
+        self.drag_anchor = None
+        self.setWidgetResizable(True)
+        self.setWidget(self.image)
+        self.image.installEventFilter(self)
+        self.viewport().installEventFilter(self)
+        self.setToolTip("双击预览放大查看")
+        # Let the form and its actions keep their room at the minimum window height.
+        self.setMinimumHeight(48)
 
     def eventFilter(self, watched, event):
+        if self.text_mode and watched is self.image:
+            event_type = event.type()
+            if event_type in (QEvent.Type.UngrabMouse, QEvent.Type.FocusOut):
+                self.drag_anchor = None
+            if event_type == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self.image.setFocus(Qt.FocusReason.MouseFocusReason)
+                self.drag_anchor = self.text_index(event.position())
+                self.set_selection(None if self.drag_anchor is None else (self.drag_anchor, self.drag_anchor))
+                return True
+            if event_type == QEvent.Type.MouseMove and self.drag_anchor is not None:
+                self.extend_selection(event.position())
+                return True
+            if event_type == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                if self.drag_anchor is not None:
+                    self.extend_selection(event.position())
+                    self.drag_anchor = None
+                return True
         if (watched in (self.image, self.viewport()) and event.type() == QEvent.Type.MouseButtonDblClick
                 and event.button() == Qt.MouseButton.LeftButton and self.base_width):
-            self.expand_requested.emit()
+            if not self.text_mode:
+                self.expand_requested.emit()
             return True
         return super().eventFilter(watched, event)
 
+    def set_text_mode(self, enabled):
+        self.text_mode = enabled
+        self.image.setCursor(Qt.CursorShape.IBeamCursor if enabled else Qt.CursorShape.ArrowCursor)
+        if not enabled:
+            self.set_page_text(None)
+
+    def set_page_text(self, result):
+        self.drag_anchor = None
+        self.set_selection(None)
+        self.page_text = result
+        self.text_shapes = tuple(
+            QPolygonF([QPointF(x, y) for x, y in glyph.points]) for glyph in result.glyphs
+        ) if result else ()
+
+    def text_index(self, point, *, nearest=False):
+        rect = self.image.pixmap_rect()
+        if rect.isEmpty() or (not nearest and not rect.contains(point.toPoint())):
+            return None
+        normalized = QPointF((point.x() - rect.x()) / rect.width(), (point.y() - rect.y()) / rect.height())
+        best_index = None
+        best_distance = float("inf")
+        for index, shape in enumerate(self.text_shapes):
+            if shape.containsPoint(normalized, Qt.FillRule.OddEvenFill):
+                return index
+            if nearest:
+                bounds = shape.boundingRect()
+                dx = max(bounds.left() - normalized.x(), 0.0, normalized.x() - bounds.right()) * rect.width()
+                dy = max(bounds.top() - normalized.y(), 0.0, normalized.y() - bounds.bottom()) * rect.height()
+                distance = dx * dx + dy * dy
+                if distance < best_distance:
+                    best_distance, best_index = distance, index
+        return best_index
+
+    def extend_selection(self, point):
+        end = self.text_index(point, nearest=True)
+        if end is not None:
+            self.set_selection((min(self.drag_anchor, end), max(self.drag_anchor, end)))
+
+    def set_selection(self, selection):
+        if self.selection == selection:
+            return
+        self.selection = selection
+        self.image.highlight = self.text_shapes[selection[0]:selection[1] + 1] if selection else ()
+        self.image.update()
+        self.selection_changed.emit(bool(selection))
+
+    def selected_text(self):
+        if self.selection is None:
+            return ""
+        first, last = self.selection
+        glyphs = self.page_text.glyphs
+        return self.page_text.text[glyphs[first].start:glyphs[last].end]
+
     def message(self, text):
+        self.set_page_text(None)
         self.pixmap = QPixmap()
         self.base_width = 0
         self.detail_pending = False
@@ -412,7 +672,8 @@ class Preview(QScrollArea):
         if self.zoom is not None:
             return max(1, round(self.base_width * self.zoom))
         # Reserve room for the scrollbar so fit width stays stable as it appears.
-        available = self.width() - self.verticalScrollBar().sizeHint().width() - 12
+        padding = 2 * (self.image.frameWidth() + self.image.margin())
+        available = self.width() - self.verticalScrollBar().sizeHint().width() - padding
         return max(1, min(available, self.base_width))
 
     def zoom_ratio(self):
@@ -431,7 +692,8 @@ class Preview(QScrollArea):
             width = self.display_width()
             scaled = self.pixmap.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
             self.image.setPixmap(scaled)
-            self.image.setMinimumSize(scaled.size())
+            padding = 2 * (self.image.frameWidth() + self.image.margin())
+            self.image.setMinimumSize(scaled.width() + padding, scaled.height() + padding)
             if width > self.pixmap.width() and not self.detail_pending:
                 self.detail_pending = True
                 self.detail_requested.emit()
@@ -458,12 +720,21 @@ class MainWindow(QMainWindow):
         self.lanes = {}
         self.lane_labels = {}
         self.import_buttons = []
+        self.folder_import_buttons = []
         self.jobs = set()
         self.ocr_jobs = {}
+        self.grouping_wait_batch = None
+        self.grouping_in_progress = False
+        self.group_resume_timer = QTimer(self)
+        self.group_resume_timer.setSingleShot(True)
+        self.group_resume_timer.timeout.connect(self.open_smart_grouping)
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         self.stopping = False
         self.preview_key = None
+        self.preview_text_cache = OrderedDict()
+        self.pending_preview_text = set()
+        self.preview_forced_ocr = set()
         self.current_attachment = None
         self.capture_voucher = None
         self.prefill_voucher = None
@@ -482,18 +753,23 @@ class MainWindow(QMainWindow):
         layout.setSpacing(12)
 
         title = QHBoxLayout()
-        title.addWidget(label("报销整理", "headline"))
-        title.addStretch()
-        title.addWidget(label("批次", "muted"))
+        app_title = label("课题组报销整理", "headline")
+        app_title.setWordWrap(False)
+        title.addWidget(app_title)
+        self.batch_controls = QWidget()
+        batch_controls = QHBoxLayout(self.batch_controls)
+        batch_controls.setContentsMargins(0, 0, 0, 0)
+        batch_controls.addStretch(1)
+        batch_controls.addWidget(label("批次", "sectionTitle"))
         self.batch_picker = NoWheelComboBox()
         self.batch_picker.setMinimumWidth(200)
         self.batch_picker.setMaximumWidth(400)
+        self.batch_picker.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.batch_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.batch_picker.setAccessibleName("选择报销批次")
-        self.batch_picker.setPlaceholderText("请先新建批次")
         self.batch_picker.currentIndexChanged.connect(self.choose_batch)
-        title.addWidget(self.batch_picker, 1)
-        title.addWidget(button("新建批次", self.edit_batch, large=True))
+        batch_controls.addWidget(self.batch_picker, 1)
+        batch_controls.addWidget(button("新建批次", self.edit_batch))
         more = QPushButton("更多")
         menu = QMenu(more)
         self.edit_batch_action = menu.addAction("编辑当前批次", lambda: self.edit_batch(True))
@@ -501,40 +777,60 @@ class MainWindow(QMainWindow):
         self.recognize_batch_action = menu.addAction("重新识别本批附件", self.recognize_batch)
         menu.addSeparator()
         menu.addAction("补件提示设置", self.edit_settings)
-        menu.addAction("使用说明与快捷键", self.show_help)
         menu.addSeparator()
         self.delete_batch_action = menu.addAction("删除当前批次…", self.delete_batch)
         more.setMenu(menu)
-        title.addWidget(more)
+        batch_controls.addWidget(more)
         self.export_button = button("预览并导出", self.open_export, True)
         self.export_button.setToolTip("导出整个批次已保存的内容，不受搜索和筛选影响；可选文件夹或 ZIP 压缩包")
-        title.addWidget(self.export_button)
+        batch_controls.addWidget(self.export_button)
+        title.addWidget(self.batch_controls, 1)
+        help_button = button("使用说明", self.show_help)
+        help_button.setToolTip("查看整理流程和键盘快捷键（F1）")
+        title.addWidget(help_button, alignment=Qt.AlignmentFlag.AlignRight)
+        QShortcut(QKeySequence("F1"), self, activated=self.show_help)
         layout.addLayout(title)
+
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages, 1)
+        self.welcome_page = self.build_welcome_page()
+        self.pages.addWidget(self.welcome_page)
+        self.workbench_page = QWidget()
+        self.pages.addWidget(self.workbench_page)
+        workbench = QVBoxLayout(self.workbench_page)
+        workbench.setContentsMargins(0, 0, 0, 0)
+        workbench.setSpacing(10)
 
         overview = QFrame(objectName="panel")
         overview_layout = QHBoxLayout(overview)
         overview_layout.setContentsMargins(14, 10, 14, 10)
-        overview_layout.addWidget(label("已计入合计", "muted"))
+        overview_layout.addWidget(label("已计入合计", "sectionTitle"))
         self.summary = label("", "total")
         self.summary.setWordWrap(False)
         self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         overview_layout.addWidget(self.summary)
         overview_layout.addStretch()
-        self.progress_label = label("", "muted")
+        self.progress_label = label("", "sectionTitle")
         self.progress_label.setWordWrap(False)
         overview_layout.addWidget(self.progress_label)
-        layout.addWidget(overview)
+        self.smart_group_overview_button = button("智能归组", self.open_smart_grouping, primary=True)
+        self.smart_group_overview_button.setToolTip("为本批次的待整理附件匹配凭证并建议项目")
+        overview_layout.addWidget(self.smart_group_overview_button)
+        workbench.addWidget(overview)
 
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
         split.setHandleWidth(10)
-        layout.addWidget(split, 1)
+        workbench.addWidget(split, 1)
         board = QWidget()
         board_layout = QVBoxLayout(board)
         board_layout.setContentsMargins(0, 0, 0, 0)
         board_layout.setSpacing(8)
         filters = QHBoxLayout()
-        self.search = edit("", "搜索项目或附件  ·  Ctrl+F")
+        board_title = label("报销项目与附件", "sectionTitle")
+        board_title.setWordWrap(False)
+        filters.addWidget(board_title)
+        self.search = edit("", "搜索  ·  Ctrl+F")
         self.search.setClearButtonEnabled(True)
         self.search.setAccessibleName("搜索项目或附件")
         self.search.setToolTip("按项目名称、备注、日期、行程或原文件名查找；不改变批次合计")
@@ -552,11 +848,23 @@ class MainWindow(QMainWindow):
         self.search.textChanged.connect(self.apply_filters)
         self.status_filter.currentIndexChanged.connect(self.apply_filters)
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self.focus_search)
+
+        self.first_steps = QFrame(objectName="firstSteps")
+        first_steps_layout = QVBoxLayout(self.first_steps)
+        first_steps_layout.setContentsMargins(10, 6, 10, 6)
+        first_steps_layout.setSpacing(3)
+        self.first_steps_title = label("", "guideTitle")
+        self.first_steps_copy = label("", "guideCopy")
+        first_steps_layout.addWidget(self.first_steps_title)
+        first_steps_layout.addWidget(self.first_steps_copy)
+        board_layout.addWidget(self.first_steps)
         self.trip_overview = QFrame(objectName="panel")
         trip_layout = QVBoxLayout(self.trip_overview)
         trip_layout.setContentsMargins(10, 6, 10, 6)
         trip_header = QHBoxLayout()
         self.trip_heading = label("差旅行程", "sectionTitle")
+        self.trip_heading.setWordWrap(False)
+        self.trip_heading.setToolTip("一个批次可以包含多个差旅行程。")
         trip_header.addWidget(self.trip_heading)
         trip_header.addStretch()
         self.edit_overview_trip_button = button("编辑所选行程", self.edit_overview_trip)
@@ -578,10 +886,10 @@ class MainWindow(QMainWindow):
         trip_layout.addWidget(self.trip_list)
         board_layout.addWidget(self.trip_overview)
         self.status_icons = {
-            "included": status_icon("√", "#167047"),
-            "pending": status_icon("?", "#956000"),
-            "unassigned": status_icon("·", "#617187"),
-            "archived": status_icon("—", "#546780"),
+            "included": status_icon("√", "#115c3b"),
+            "pending": status_icon("?", "#754700"),
+            "unassigned": status_icon("·", "#42566e"),
+            "archived": status_icon("—", "#42566e"),
         }
         columns = QHBoxLayout()
         for category in CATEGORIES:
@@ -600,9 +908,19 @@ class MainWindow(QMainWindow):
             lane.dropped_items.connect(self.move_items)
             lane_layout.addWidget(lane)
             add_files = button("添加附件", partial(self.pick_files, category), large=True)
-            add_files.setToolTip(f"添加到{category}；选中项目时会直接加入该项目。也可拖入 PDF、JPG、PNG。")
+            add_files.setObjectName("addAttachment")
+            add_files.setAccessibleName(f"添加{category}附件")
+            add_files.setToolTip(f"导入为{category}的待整理附件")
+            add_folder = button("导入文件夹", partial(self.pick_folder, category))
+            add_folder.setAccessibleName(f"向{category}导入文件夹")
+            add_folder.setToolTip("递归导入 PDF、JPG、JPEG、PNG，保留原文件")
             self.import_buttons.append(add_files)
-            lane_layout.addWidget(add_files)
+            self.folder_import_buttons.append(add_folder)
+            import_actions = QHBoxLayout()
+            import_actions.setSpacing(4)
+            import_actions.addWidget(add_files, 1)
+            import_actions.addWidget(add_folder, 1)
+            lane_layout.addLayout(import_actions)
             columns.addWidget(frame, 1)
             self.lanes[category] = lane
             self.lane_labels[category] = heading
@@ -611,10 +929,16 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         self.selection_hint = label("", "muted")
         board_layout.addWidget(self.selection_hint)
-        self.new_expense_button = button("新建报销项目", self.new_expense, True)
+        self.new_expense_button = button("新建报销项目", self.new_expense, large=True)
+        self.new_expense_button.setObjectName("newExpense")
         self.join_expense_button = button("加入已有项目", partial(self.group_selected, existing=True), large=True)
+        self.smart_group_button = button("智能归组", self.open_smart_grouping, large=True)
+        self.batch_confirm_button = button("批量确认并计入", self.confirm_pending_expenses)
+        self.batch_confirm_button.setToolTip("确认所选的待核对项目，并列出未能计入的原因")
         actions.addWidget(self.new_expense_button)
         actions.addWidget(self.join_expense_button)
+        actions.addWidget(self.smart_group_button)
+        actions.addWidget(self.batch_confirm_button)
         actions.addStretch()
         self.delete_button = button("删除所选", self.remove_selected)
         self.delete_button.setToolTip("删除选中的项目或附件（Del）；删除项目会保留附件")
@@ -628,10 +952,12 @@ class MainWindow(QMainWindow):
         context = QHBoxLayout()
         self.detail_title = label("报销详情", "heading")
         self.detail_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.detail_status = label("", "muted")
+        self.detail_status = label("", "detailStatus")
         self.detail_status.setWordWrap(False)
         context.addWidget(self.detail_title, 1)
         context.addWidget(self.detail_status)
+        self.add_current_project_attachment = button("向当前项目补件", self.pick_current_project_files)
+        context.addWidget(self.add_current_project_attachment)
         inspector_layout.addLayout(context)
         self.detail_tabs = QTabWidget(objectName="details")
         self.detail_tabs.setMinimumHeight(150)
@@ -640,6 +966,9 @@ class MainWindow(QMainWindow):
         self.attachment_scroll, self.attachment_layout = detail_form()
         self.detail_tabs.addTab(self.project_scroll, "项目")
         self.detail_tabs.addTab(self.attachment_scroll, "附件")
+        self.project_file_jump = button("拟导出文件名", self.show_project_file_preview)
+        self.project_file_jump.setObjectName("exportNameJump")
+        self.detail_tabs.setCornerWidget(self.project_file_jump)
         self.preview = Preview()
         self.preview_dialog = None
         self.preview_panel = QWidget()
@@ -671,10 +1000,31 @@ class MainWindow(QMainWindow):
         zoom.addStretch(1)
         zoom.addWidget(self.preview_expand)
         preview_layout.addLayout(zoom)
+        text_controls = QHBoxLayout()
+        self.preview_text_toggle = QPushButton("文字选择", objectName="previewTextMode")
+        self.preview_text_toggle.setCheckable(True)
+        self.preview_text_toggle.setToolTip("选择并复制 PDF 或图片中的文字")
+        self.preview_text_toggle.toggled.connect(self.set_preview_text_mode)
+        self.preview_copy = button("复制文字", self.copy_preview_text)
+        self.preview_copy.setEnabled(False)
+        self.preview_ocr = button("OCR 识别本页", self.switch_preview_text_source)
+        self.preview_ocr.hide()
+        self.preview_text_status = label("", "muted")
+        self.preview_text_status.setWordWrap(False)
+        self.preview_text_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        text_controls.addWidget(self.preview_text_toggle)
+        text_controls.addWidget(self.preview_copy)
+        text_controls.addWidget(self.preview_ocr)
+        text_controls.addWidget(self.preview_text_status, 1)
+        preview_layout.addLayout(text_controls)
         preview_layout.addWidget(self.preview, 1)
         self.preview.zoom_changed.connect(self.update_zoom_controls)
         self.preview.detail_requested.connect(self.load_preview_detail)
         self.preview.expand_requested.connect(self.toggle_preview)
+        self.preview.selection_changed.connect(self.preview_copy.setEnabled)
+        copy_shortcut = QShortcut(QKeySequence.StandardKey.Copy, self.preview.image)
+        copy_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        copy_shortcut.activated.connect(self.copy_preview_text)
         self.preview_label = label("", "muted")
         self.previous = button("上一页", lambda: self.change_page(-1))
         self.next_page = button("下一页", lambda: self.change_page(1))
@@ -707,8 +1057,76 @@ class MainWindow(QMainWindow):
         inspector_layout.addWidget(self.details_split, 1)
         split.addWidget(inspector)
         split.setSizes([710, 430])
+        self.import_summary = label("", "muted")
+        self.import_summary.setWordWrap(False)
+        self.statusBar().addPermanentWidget(self.import_summary)
+        self.import_summary.hide()
         self.statusBar().showMessage("材料保存在本机  ·  导出生成副本")
         self.reload_batches()
+
+    def build_welcome_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 0, 8, 0)
+        layout.setSpacing(14)
+        layout.addStretch(1)
+
+        hero = QFrame(objectName="welcomeHero")
+        hero_layout = QHBoxLayout(hero)
+        hero_layout.setContentsMargins(30, 28, 30, 28)
+        hero_layout.setSpacing(28)
+        intro = QVBoxLayout()
+        intro.setSpacing(12)
+        intro.addStretch(1)
+        intro.addWidget(label("从附件到报销包", "welcomeTitle"))
+        intro.addWidget(label(
+            "把发票、行程单和支付记录按每笔支出归到一起，核对金额后，导出 Excel 清单和整理好的附件。",
+            "welcomeCopy",
+        ))
+        intro.addSpacing(6)
+        self.welcome_start = button("新建第一个批次", self.edit_batch)
+        self.welcome_start.setObjectName("welcomeStart")
+        intro.addWidget(self.welcome_start, alignment=Qt.AlignmentFlag.AlignLeft)
+        intro.addStretch(1)
+        hero_layout.addLayout(intro, 5)
+
+        example = QFrame(objectName="panel")
+        example_layout = QVBoxLayout(example)
+        example_layout.setContentsMargins(18, 16, 18, 16)
+        example_layout.setSpacing(8)
+        example_layout.addWidget(label("报销项目示例", "muted"))
+        example_layout.addWidget(label("打车去会场", "exampleTitle"))
+        example_layout.addWidget(label("附件：打车发票、对应行程单"))
+        example_layout.addSpacing(4)
+        total = QHBoxLayout()
+        total.addWidget(label("申报金额", "exampleTotal"))
+        total.addStretch(1)
+        amount = label("¥68.00", "exampleAmount")
+        amount.setWordWrap(False)
+        total.addWidget(amount)
+        example_layout.addLayout(total)
+        example_layout.addWidget(label("发票和对应行程单只计一次。", "muted"))
+        hero_layout.addWidget(example, 4)
+        layout.addWidget(hero)
+
+        steps = QHBoxLayout()
+        steps.setSpacing(12)
+        for title, description in (
+            ("1  新建批次", "同一次要交的材料放在同一个批次。"),
+            ("2  按支出整理", "一笔支出建一个报销项目，同一笔的附件放在一起。"),
+            ("3  核对并导出", "确认金额后计入合计，预检通过后可导出。"),
+        ):
+            card = QFrame(objectName="panel")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(14, 12, 14, 12)
+            card_layout.setSpacing(5)
+            card_layout.addWidget(label(title, "heading"))
+            card_layout.addWidget(label(description, "muted"))
+            card_layout.addStretch(1)
+            steps.addWidget(card, 1)
+        layout.addLayout(steps)
+        layout.addStretch(2)
+        return page
 
     def notify(self, text):
         self.statusBar().showMessage(text, 7000)
@@ -717,25 +1135,57 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "报销整理", str(text))
 
     def show_help(self):
-        QMessageBox.information(self, "怎样整理报销", (
-            "1. 新建批次：填写报销人、单位和提交日期。\n\n"
-            "2. 添加附件：把发票、行程单等拖入相应分类。\n"
-            "一笔支出就是一个「报销项目」，可以包含多份附件。\n"
-            "按住 Ctrl 选中同一笔支出的附件，再点「新建报销项目」。\n\n"
-            "3. 核对项目：填写名称、发生日期和申报金额，点「确认并计入」。\n"
-            "「保存待核对」暂不计金额。支付记录等补充文件放在对应项目的附件中，\n"
-            "可将附件用途设为「补充材料（不计金额）」。\n\n"
-            "差旅行程：一个批次可有多个行程，在看板上方双击即可编辑名称和日期。\n\n"
-            "4. 预览并导出：先保存修改，再检查材料并导出报销包。\n\n"
-            "Ctrl+F 搜索 · Ctrl+单击多选 · Del 删除所选\n"
-            "拖到项目上可加入附件；拖回分类空白处可移出项目。\n"
-            "双击原件预览可放大，按 Esc 返回。\n"
-            "删除历史批次：先选择批次，再点「更多 → 删除当前批次」。"
-        ))
+        dialog = QDialog(self)
+        dialog.setWindowTitle("使用说明")
+        dialog.resize(670, 550)
+        layout = QVBoxLayout(dialog)
+        guide = QTextBrowser()
+        guide.setAccessibleName("报销使用说明")
+        guide.document().setDocumentMargin(14)
+        guide.setHtml("""
+            <h2 style="margin-top:0; color:#123f81">新手 3 分钟上手</h2>
+            <p><b>一个报销项目 = 一笔支出。</b>同一趟打车的发票和行程单、同一笔采购的发票、订单和付款截图，
+            都放在同一个项目里，金额只计一次。</p>
+
+            <p><b>1. 建批次并导入</b><br>
+            点<b>「新建批次」</b>，再点<b>「导入文件夹」</b>，或将整个文件夹、若干 PDF 和图片拖到分类栏空白处。
+            常规导入进入待整理区。要给已有项目补件，请明确拖到项目卡片或点<b>「向当前项目补件」</b>。</p>
+
+            <p><b>2. 一键智能归组</b><br>
+            等识别完成后点<b>「智能归组」</b>。软件会尝试把同笔发票与行程单或支付记录配对，预填可识别的乘车日、金额和类型。
+            若提示「疑似与已有合并件重复」，核对后可勾选一并清理。
+            <b style="color:#c62828">清理只移出本批次工作副本，磁盘原件会保留。</b></p>
+
+            <p><b>3. 核对并确认</b><br>
+            检查右侧事项、日期、申报金额和<b>「拟导出文件名」</b>，差旅项目还要选行程。
+            点<b>「确认并计入」</b>后会跳到当前视图的下一笔待核对，也可同栏 Ctrl 多选后点<b>「批量确认并计入」</b>。<br>
+            <b style="color:#c62828">金额和日期请逐笔对照原件，核对后再确认。未确认项目不计入合计。</b></p>
+
+            <p><b>4. 预览并导出</b><br>
+            点<b>「预览并导出」</b>，先处理预检问题。勾选合并后，成对的打车 PDF 会按发票在前、行程单在后的顺序合并。
+            导出完成点<b>「打开导出位置」</b>，从《报销汇总.xlsx》的<b>「附件索引」</b>点击路径，可查看对应原件。</p>
+
+            <h3 style="color:#123f81">必看提醒</h3>
+            <p><b style="color:#c62828">运行前先完整解压 ZIP，再双击「课题组报销整理.exe」。</b><br>
+            <b style="color:#c62828">同笔发票附带的付款截图、订单、情况说明可设为「补充材料（不计金额）」。
+            大额发票按张提示补核验。</b></p>
+
+            <p><b>快捷键</b>　F1 使用说明 · Ctrl+F 搜索 · Ctrl 单击多选 · Del 删除所选 · 双击大图 · Esc 退出大图</p>
+        """)
+        layout.addWidget(guide, 1)
+        close = QDialogButtonBox()
+        close.addButton("关闭", QDialogButtonBox.ButtonRole.RejectRole)
+        close.rejected.connect(dialog.reject)
+        layout.addWidget(close)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def focus_search(self):
-        self.search.setFocus()
-        self.search.selectAll()
+        if self.batch_id is not None:
+            self.search.setFocus()
+            self.search.selectAll()
 
     def clear_filters(self):
         self.search.blockSignals(True)
@@ -784,7 +1234,7 @@ class MainWindow(QMainWindow):
             elif self.batch_id is None:
                 message = "新建批次后\n在这里添加附件"
             else:
-                message = "拖入 PDF 或图片\n也可点下方「添加附件」"
+                message = "拖入凭证或文件夹\n也可点下方「添加附件」"
             lane.show_empty_message(message)
         self.update_expense_actions()
 
@@ -803,6 +1253,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.stopping = True
+        self.group_resume_timer.stop()
         if self.preview_dialog is not None:
             self.preview_dialog.reject()
         self.pool.clear()
@@ -821,11 +1272,24 @@ class MainWindow(QMainWindow):
         self.choose_batch()
 
     def choose_batch(self):
+        previous_batch = self.batch_id
         self.batch_id = self.batch_picker.currentData()
+        if self.batch_id != previous_batch:
+            self.grouping_wait_batch = None
+            self.group_resume_timer.stop()
+            self.import_summary.hide()
+        self.batch_picker.setToolTip(self.batch_picker.currentText())
         self.selected = None
         self.clear_new_expense()
         self.clear_filters()
         self.refresh()
+        has_batch = self.batch_id is not None
+        self.batch_controls.setVisible(has_batch)
+        self.pages.setCurrentWidget(self.workbench_page if has_batch else self.welcome_page)
+        if not has_batch:
+            self.welcome_start.setFocus()
+        elif previous_batch is None and not (self.snapshot.expenses or self.snapshot.attachments):
+            self.import_buttons[0].setFocus()
 
     def need_batch(self):
         if self.batch_id is None:
@@ -912,6 +1376,8 @@ class MainWindow(QMainWindow):
         self.refresh(update_details=False)
         if self.trip_field_refresh:
             self.trip_field_refresh()
+        if self.update_export_preview:
+            self.update_export_preview()
         self.notify("行程已保存，关联项目和附件保持不变。")
 
     def refresh_trip_overview(self):
@@ -922,7 +1388,7 @@ class MainWindow(QMainWindow):
             selected_id = trips[0].id
         self.trip_list.blockSignals(True)
         self.trip_list.clear()
-        self.trip_heading.setText(f"差旅行程 · {len(trips)} 个" if trips else "差旅行程 · 可添加多个")
+        self.trip_heading.setText(f"差旅行程 · {len(trips)} 个" if trips else "差旅行程")
         for trip in trips:
             projects = [e for e in self.snapshot.expenses if e.trip_id == trip.id]
             total = sum(e.amount_cents or 0 for e in projects if e.status == "included")
@@ -1049,21 +1515,26 @@ class MainWindow(QMainWindow):
         ungrouped = sum(item.expense_id is None and item.trip_id is None for item in attachments)
         total = sum(item.amount_cents or 0 for item in expenses if item.status == "included")
         self.summary.setText(f"¥{money(total)}")
-        if self.snapshot is None:
-            progress = "先新建批次，再添加报销材料"
-        elif not expenses and not attachments:
-            progress = "批次已就绪，可以添加附件"
+        if self.snapshot is not None and not expenses and not attachments:
+            progress = "本批次还没有材料"
         else:
             progress = f"待整理附件 {ungrouped} 份  ·  待核对项目 {pending} 笔"
         self.progress_label.setText(progress)
         self.progress_label.setToolTip("待整理附件：尚未归入项目或行程。待核对项目：保存后尚未确认，暂不计入合计。")
+        if ungrouped:
+            self.first_steps_title.setText("将同一笔支出的附件归入一个报销项目")
+            self.first_steps_copy.setText("点「智能归组」查看建议，也可在看板 Ctrl 多选附件后手动建项目。")
+        else:
+            self.first_steps_title.setText("先添加附件，再按支出建项目")
+            self.first_steps_copy.setText("点「添加附件」或「导入文件夹」，也可把凭证或文件夹拖到对应分类。")
         self.export_button.setEnabled(bool(expenses or attachments))
+        set_style_property(self.export_button, "waitingForFirstProject", bool(ungrouped and not expenses))
         self.edit_batch_action.setEnabled(self.batch_id is not None)
         self.delete_batch_action.setEnabled(self.batch_id is not None)
         self.trips_action.setEnabled(self.batch_id is not None)
         self.recognize_batch_action.setEnabled(bool(attachments))
         self.batch_picker.setEnabled(self.batch_id is not None)
-        for control in self.import_buttons:
+        for control in (*self.import_buttons, *self.folder_import_buttons):
             control.setEnabled(self.batch_id is not None)
         active = False
         for category, lane in self.lanes.items():
@@ -1089,7 +1560,7 @@ class MainWindow(QMainWindow):
                 parent.setExpanded(key in expanded)
             for item in attachments:
                 if item.category == category and item.expense_id is None:
-                    suffix = "待整理 · 请归入报销项目" if item.trip_id is None else f"随行程导出 · {trips.get(item.trip_id, '')}"
+                    suffix = "待整理附件" if item.trip_id is None else f"随行程导出 · {trips.get(item.trip_id, '')}"
                     key = ("attachment", item.id)
                     status = "unassigned" if item.trip_id is None else "archived"
                     rows[key] = self.add_row(lane, f"{item.original_name}\n{suffix}", key, status)
@@ -1114,6 +1585,10 @@ class MainWindow(QMainWindow):
         item.setData(0, KEY + 1, status)
         item.setIcon(0, self.status_icons[status])
         item.setToolTip(0, text)
+        if key[0] == "expense":
+            font = item.font(0)
+            font.setWeight(QFont.Weight.DemiBold)
+            item.setFont(0, font)
         return item
 
     def pick_item(self, category, current, previous):
@@ -1135,23 +1610,37 @@ class MainWindow(QMainWindow):
     def expense(self, expense_id):
         return next((item for item in self.snapshot.expenses if item.id == expense_id), None)
 
-    def pick_files(self, category):
+    def pick_files(self, category, *, target=None):
         if not self.need_batch():
             return
         paths, _ = QFileDialog.getOpenFileNames(self, "选择附件", "", "报销附件 (*.pdf *.jpg *.jpeg *.png)")
-        target = self.selected if self.category == category and self.selected in self.selected_keys() else None
         if paths:
             self.import_files(category, [Path(path) for path in paths], target)
 
-    def import_files(self, category, paths, target):
+    def pick_folder(self, category):
+        if not self.need_batch():
+            return
+        folder = QFileDialog.getExistingDirectory(self, "选择凭证文件夹")
+        if folder:
+            self.import_files(category, [Path(folder)])
+
+    def pick_current_project_files(self):
+        expense = self.expense(self.inspected_project_id) if self.inspected_project_id is not None else None
+        if expense is not None:
+            self.pick_files(expense.category, target=("expense", expense.id))
+
+    def import_files(self, category, paths, target=None):
         if not paths or not self.need_batch():
             return
         expense_id = self.target_expense_id(target)
-        added, duplicates, failures = [], [], []
-        for path in paths:
+        scan = scan_import_paths(paths, category)
+        added, duplicates = [], []
+        failures = [f"{path.name}：{error}" for path, error in scan.failures]
+        for candidate in scan.files:
+            path = candidate.path
             try:
-                item, created = self.store.import_file(self.batch_id, category, path, expense_id)
-            except (ValueError, OSError) as error:
+                item, created = self.store.import_file(self.batch_id, candidate.category, path, expense_id)
+            except (ValueError, OSError, DatabaseError) as error:
                 failures.append(f"{path.name}：{error}")
                 continue
             if created:
@@ -1163,10 +1652,17 @@ class MainWindow(QMainWindow):
             self.clear_new_expense()
             self.clear_filters()
             self.refresh(("attachment", added[0].id))
+            self.lanes[added[0].category].setFocus()
             for item in added:
                 self.queue_ocr(item)
-        self.notify(f"已导入 {len(added)} 份，重复 {len(duplicates)} 份。")
-        if duplicates:
+        summary = f"已导入 {len(added)} 份凭证，跳过 {len(duplicates)} 份重复文件 / {scan.skipped_non_vouchers} 份非凭证文件"
+        if scan.has_directories or scan.skipped_non_vouchers:
+            self.import_summary.setText(summary)
+            self.import_summary.show()
+        else:
+            self.import_summary.hide()
+            self.notify(summary)
+        if duplicates and not scan.has_directories:
             entries = "\n".join(f"· {name}" for name in dict.fromkeys(duplicates))
             dialog = QMessageBox(QMessageBox.Icon.Information, "重复附件",
                                  f"本批次已包含以下附件：\n{entries}", parent=self)
@@ -1190,6 +1686,89 @@ class MainWindow(QMainWindow):
         return [tuple(item.data(0, KEY)) for item in self.lanes[self.category].selectedItems()
                 if not item.isHidden() and (item.parent() is None or not item.parent().isHidden())]
 
+    def visible_pending_expense_ids(self):
+        ids = []
+        for lane in self.lanes.values():
+            for index in range(lane.topLevelItemCount()):
+                row = lane.topLevelItem(index)
+                kind, item_id = row.data(0, KEY)
+                if kind == "expense" and not row.isHidden() and row.data(0, KEY + 1) == "pending":
+                    ids.append(item_id)
+        return ids
+
+    def select_after_confirmation(self, saved, attachment_id):
+        remaining = self.visible_pending_expense_ids()
+        if saved.id in remaining:
+            position = remaining.index(saved.id)
+            remaining = remaining[position + 1:] + remaining[:position]
+        if remaining:
+            self.refresh(("expense", remaining[0]))
+            lane = self.lanes[self.category]
+            lane.scrollToItem(lane.currentItem())
+            self.notify(f"已确认「{saved.title}」，已切换至下一笔待核对（剩余 {len(remaining)} 笔）")
+        else:
+            self.refresh(("expense", saved.id), attachment_id=attachment_id)
+            scope = "当前视图的" if any(item.status == "pending" for item in self.snapshot.expenses) else ""
+            self.notify(f"{scope}待核对项目已全部确认，可点击「预览并导出」。")
+
+    def confirm_pending_expenses(self):
+        selected = {item_id for kind, item_id in self.selected_keys() if kind == "expense"}
+        if not selected or self.snapshot is None or self.new_expense_draft is not None:
+            return
+        records = {item.id: item for item in self.snapshot.expenses}
+        confirmed, skipped = [], []
+        for item_id in self.visible_pending_expense_ids():
+            if item_id not in selected:
+                continue
+            try:
+                vouchers, fields = {}, {"status": "included"}
+                if item_id == self.inspected_project_id and self.capture_expense_fields:
+                    vouchers, fields = self.capture_expense_fields("included")
+                self.store.save_expense_with_vouchers(item_id, vouchers, pending_ocr_ids=self.ocr_jobs.keys(), **fields)
+            except (ValueError, OSError, DatabaseError) as error:
+                skipped.append((records[item_id], str(error)))
+            else:
+                confirmed.append(item_id)
+
+        if confirmed:
+            if self.inspected_project_id in confirmed:
+                target = skipped[0][0].id if skipped else self.inspected_project_id
+                self.refresh(("expense", target))
+            else:
+                # Keep the open editor intact if its project still needs attention.
+                self.refresh(update_details=False)
+        if confirmed or skipped:
+            self.show_batch_confirmation_report(len(confirmed), skipped)
+
+    def show_batch_confirmation_report(self, confirmed, skipped):
+        summary = f"已确认并计入 {confirmed} 笔，跳过 {len(skipped)} 笔。"
+        self.notify(summary)
+        if not skipped:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("批量确认结果")
+        dialog.resize(560, 320)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label(summary, "heading"))
+        reasons = QListWidget()
+        reasons.setAccessibleName("跳过的项目与原因")
+        reasons.setWordWrap(True)
+        reasons.setTextElideMode(Qt.TextElideMode.ElideNone)
+        for expense, reason in skipped:
+            title = expense.title or "未命名项目"
+            date_label = f"（{expense.date}）" if expense.date else ""
+            message = f"「{title}」{date_label} · {reason}"
+            row = QListWidgetItem(message)
+            row.setToolTip(message)
+            reasons.addItem(row)
+        layout.addWidget(reasons)
+        close = QDialogButtonBox()
+        close.addButton("关闭", QDialogButtonBox.ButtonRole.AcceptRole)
+        close.accepted.connect(dialog.accept)
+        layout.addWidget(close)
+        dialog.exec()
+        dialog.deleteLater()
+
     def new_expense(self):
         if not self.need_batch():
             return
@@ -1211,23 +1790,170 @@ class MainWindow(QMainWindow):
     def update_expense_actions(self):
         if not hasattr(self, "join_expense_button"):
             return
+        self.first_steps.setVisible(
+            self.snapshot is not None and not self.snapshot.expenses and self.new_expense_draft is None,
+        )
+        unassigned = self.selected_unassigned_materials()
         can_join = self.snapshot is not None and self.new_expense_draft is None and any(
             item.category == self.category for item in self.snapshot.expenses
         )
-        self.join_expense_button.setEnabled(bool(can_join and self.selected_unassigned_materials()))
-        self.new_expense_button.setEnabled(self.batch_id is not None and self.new_expense_draft is None)
+        self.join_expense_button.setEnabled(bool(can_join and unassigned))
+        can_create = self.batch_id is not None and self.new_expense_draft is None
+        self.new_expense_button.setEnabled(can_create)
+        has_unassigned = bool(self.snapshot and self.smart_group_materials(self.snapshot))
+        can_group = has_unassigned and can_create and not self.grouping_in_progress
+        self.smart_group_overview_button.setEnabled(can_group)
+        self.smart_group_button.setEnabled(can_group)
+        self.smart_group_button.setVisible(has_unassigned)
+        set_style_property(self.new_expense_button, "hasMaterials", can_create and bool(unassigned))
         keys = self.selected_keys()
+        selected_projects = {item_id for kind, item_id in keys if kind == "expense"}
+        can_batch = can_create and len(selected_projects) > 1 and any(
+            item.id in selected_projects and item.status == "pending" for item in self.snapshot.expenses
+        )
+        self.batch_confirm_button.setVisible(can_batch)
+        self.batch_confirm_button.setEnabled(can_batch)
         self.delete_button.setEnabled(bool(keys))
-        unassigned = self.selected_unassigned_materials()
         if self.new_expense_draft is not None:
             hint = "在右侧填写项目，保存后完成新建"
         elif unassigned:
-            hint = f"已选 {len(unassigned)} 份待整理附件，可新建或加入项目"
+            action = "可新建或加入已有项目" if can_join else "可新建报销项目"
+            hint = f"已选 {len(unassigned)} 份附件 · {action}"
         elif keys:
             hint = f"已选 {len(keys)} 项 · 在右侧核对详情"
         else:
-            hint = "一笔支出 = 一个报销项目 · 按 Ctrl 可多选附件"
+            hint = "一笔支出对应一个报销项目 · 按 Ctrl 可多选附件"
         self.selection_hint.setText(hint)
+
+    @staticmethod
+    def smart_group_materials(snapshot):
+        return [item for item in snapshot.attachments if item.expense_id is None and item.trip_id is None]
+
+    def ask_grouping_ocr(self, count):
+        dialog = QMessageBox(QMessageBox.Icon.Information, "附件仍在识别", parent=self)
+        dialog.setText(f"当前仍有 {count} 份待整理附件正在识别中。")
+        dialog.setInformativeText("等待识别完成后会自动打开归组建议。")
+        wait = dialog.addButton("等待识别完成", QMessageBox.ButtonRole.AcceptRole)
+        now = dialog.addButton("先按当前结果归组", QMessageBox.ButtonRole.ActionRole)
+        cancel = dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(wait)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() is wait:
+            return "wait"
+        if dialog.clickedButton() is now:
+            return "now"
+        return "cancel"
+
+    def resume_grouping_if_ready(self):
+        batch_id = self.grouping_wait_batch
+        if batch_id is None or batch_id != self.batch_id:
+            return
+        if any(item.id in self.ocr_jobs for item in self.smart_group_materials(self.snapshot)):
+            return
+        self.grouping_wait_batch = None
+        if self.new_expense_draft is not None:
+            self.notify("识别已完成。保存当前项目后可打开智能归组。")
+            return
+
+        self.group_resume_timer.start(0)
+
+    def open_smart_grouping(self):
+        if self.stopping or self.grouping_in_progress or self.new_expense_draft is not None or not self.need_batch():
+            return
+        self.group_resume_timer.stop()
+        snapshot = self.store.snapshot(self.batch_id)
+        materials = self.smart_group_materials(snapshot)
+        if not materials:
+            self.notify("本批次没有待整理附件。")
+            return
+        running = sum(item.id in self.ocr_jobs for item in materials)
+        if running:
+            decision = self.ask_grouping_ocr(running)
+            if decision == "wait":
+                self.grouping_wait_batch = snapshot.batch.id
+                self.notify("识别完成后将自动打开智能归组建议。")
+                self.resume_grouping_if_ready()
+                return
+            if decision != "now":
+                return
+            snapshot = self.store.snapshot(self.batch_id)
+        self.grouping_wait_batch = None
+        self.grouping_in_progress = True
+        self.update_expense_actions()
+        batch_id = snapshot.batch.id
+
+        def analyze():
+            combined_ids = {item.id for item in snapshot.attachments if item.trip_id is None and is_existing_combined_pdf(item)}
+            return suggest_groups(snapshot.attachments, combined_pdf_ids=combined_ids)
+
+        def complete(result):
+            try:
+                if self.batch_id == batch_id and self.new_expense_draft is None:
+                    self.show_grouping_result(batch_id, result)
+            finally:
+                self.grouping_in_progress = False
+                self.update_expense_actions()
+
+        def failed(message):
+            self.grouping_in_progress = False
+            self.update_expense_actions()
+            if self.batch_id == batch_id:
+                self.warn(f"无法生成智能归组建议。\n{message}")
+
+        if running:
+            try:
+                result = suggest_groups(snapshot.attachments)
+            except (TypeError, ValueError) as error:
+                failed(str(error))
+            else:
+                complete(result)
+        else:
+            self.notify(f"正在检查 {len(materials)} 份待整理附件。")
+            self.run_job(analyze, complete, failed, priority=1)
+
+    def show_grouping_result(self, batch_id, result):
+        dialog = GroupingDialog(result, self.store.snapshot(batch_id).trips, self)
+        try:
+            if not dialog.exec():
+                return
+            trip_id = dialog.selected_trip_id()
+            suggestions = dialog.selected_suggestions()
+            discard_ids = dialog.duplicate_attachment_ids_to_remove() & result.duplicate_attachment_ids
+        finally:
+            dialog.deleteLater()
+        drafts = [PendingExpenseDraft(
+            category=suggestion.category, title=suggestion.title, date=suggestion.date, kind=suggestion.kind,
+            trip_id=trip_id if suggestion.category == "差旅" else None, notes="\n".join(suggestion.warnings),
+            attachments=suggestion.attachments,
+        ) for suggestion in suggestions]
+        selected_ids = {item.id for draft in drafts for item in draft.attachments}
+        candidates = {item.id: item for item in result.ungrouped}
+        candidates.update((item.id, item) for suggestion in result.suggestions for item in suggestion.attachments)
+        discarded = [candidates[item_id] for item_id in sorted((discard_ids - selected_ids) & candidates.keys())]
+        try:
+            created = self.store.create_pending_expenses(batch_id, drafts, discard_duplicates=discarded)
+        except (ValueError, OSError, DatabaseError) as error:
+            self.refresh()
+            self.warn(f"未应用归组和清理，请重新查看智能归组建议。\n{error}")
+            return
+        for item in discarded:
+            self.ocr_jobs.pop(item.id, None)
+        if created:
+            self.clear_filters()
+            self.refresh(("expense", created[0].id))
+            lane = self.lanes[created[0].category]
+            lane.scrollToItem(lane.currentItem())
+            lane.setFocus()
+            summary = f"已生成 {len(created)} 笔待核对项目，确认后计入报销。"
+        else:
+            summary = ""
+            if discarded:
+                self.refresh()
+        if discarded:
+            summary += f"已从本批次移除 {len(discarded)} 份疑似重复散页，原始文件已保留。"
+        if summary:
+            self.notify(summary)
 
     def start_new_expense(self, category, items):
         trips = {item.trip_id for item in items if item.trip_id is not None}
@@ -1415,8 +2141,12 @@ class MainWindow(QMainWindow):
                 self.update_candidates(result)
                 if self.prefill_voucher:
                     self.prefill_voucher()
-            if self.batch_id == item.batch_id and self.update_amount_preview:
-                self.update_amount_preview()
+            if self.batch_id == item.batch_id:
+                if self.update_expense_suggestions:
+                    self.update_expense_suggestions(item.id)
+                if self.update_amount_preview:
+                    self.update_amount_preview()
+                self.resume_grouping_if_ready()
 
         self.run_job(
             lambda: recognize(item.path, self.model_dir, is_cancelled=lambda: self.stopping),
@@ -1437,6 +2167,16 @@ class MainWindow(QMainWindow):
             self.attachment_picker.setCurrentIndex(self.attachment_picker.findData(id))
         self.detail_tabs.setCurrentWidget(self.attachment_scroll)
 
+    def show_detail_status(self, text, state=""):
+        self.detail_status.setText(text)
+        set_style_property(self.detail_status, "state", state)
+        self.detail_status.setVisible(bool(text))
+
+    def show_project_file_preview(self):
+        if self.project_file_preview is not None:
+            self.detail_tabs.setCurrentWidget(self.project_scroll)
+            self.project_scroll.ensureWidgetVisible(self.project_file_preview, 0, 4)
+
     def refresh_details(self, attachment_id=None):
         self.trip_field_refresh = None
         self.action_panel.hide()
@@ -1448,39 +2188,43 @@ class MainWindow(QMainWindow):
         self.attachment_picker = None
         self.current_attachment = None
         self.capture_voucher = None
+        self.capture_expense_fields = None
         self.prefill_voucher = None
         self.voucher_drafts = {}
         self.expense_inputs = None
         self.update_amount_preview = None
+        self.update_expense_suggestions = None
+        self.update_export_preview = None
+        self.project_file_preview = None
+        self.project_file_jump.hide()
+        self.add_current_project_attachment.hide()
         self.preview_key = None
         self.preview.message("选中附件后，在这里查看原件")
         self.set_page_controls(0)
         self.detail_title.setText("报销详情")
-        self.detail_status.clear()
+        self.show_detail_status("")
         draft = self.new_expense_draft
-        self.form_panel.setProperty("creating", draft is not None)
-        self.form_panel.style().unpolish(self.form_panel)
-        self.form_panel.style().polish(self.form_panel)
-        self.form_panel.update()
+        set_style_property(self.form_panel, "creating", draft is not None)
         self.entry_hint.setVisible(draft is not None)
         if self.snapshot is None or (self.selected is None and draft is None):
             self.preview_panel.setVisible(False)
             self.detail_tabs.setTabVisible(0, True)
             self.detail_tabs.setTabVisible(1, False)
             self.detail_tabs.setTabText(0, "开始使用")
-            self.detail_title.setText("整理好材料，轻松报销")
-            for title, description in (
-                ("1  新建批次", "同一次提交的报销材料，放在一个批次里。"),
-                ("2  添加附件，归入项目", "一笔支出建一个项目；对应的发票、行程单放在一起。"),
-                ("3  核对金额，预览导出", "确认后的项目才计入合计。导出前会检查材料。"),
-            ):
-                self.project_form.addWidget(label(title, "sectionTitle"))
-                self.project_form.addWidget(label(description, "muted"))
-                self.project_form.addSpacing(12)
             if self.snapshot is None:
-                self.project_form.addWidget(button("新建第一个批次", self.edit_batch, True))
+                return
+            if self.snapshot.expenses or self.snapshot.attachments:
+                self.detail_title.setText("选择要核对的项目或附件")
+                self.detail_tabs.setTabText(0, "操作提示")
+                self.project_form.addWidget(label("点项目，核对这笔支出", "sectionTitle"))
+                self.project_form.addWidget(label("检查发生日期和申报金额，确认后才计入批次合计。", "muted"))
+                self.project_form.addSpacing(8)
+                self.project_form.addWidget(label("点附件，查看原件", "sectionTitle"))
+                self.project_form.addWidget(label("可核对识别结果、调整附件用途。", "muted"))
             else:
-                self.project_form.addWidget(label("点击左侧项目或附件，即可开始核对。", "muted"))
+                self.detail_title.setText("一个报销项目包含什么？")
+                self.project_form.addWidget(label("例如：打车去会场", "sectionTitle"))
+                self.project_form.addWidget(label("把这趟打车的发票和行程单放进同一个项目。核对这一趟实际申报的金额后，再确认计入。", "muted"))
             self.project_form.addStretch()
             return
         self.detail_tabs.setTabText(0, "项目信息")
@@ -1506,11 +2250,15 @@ class MainWindow(QMainWindow):
             name = expense.title or "未命名项目"
             self.detail_title.setText(f"新建项目 · {expense.category}" if draft else name)
             if not draft:
-                self.detail_status.setText(PROJECT_STATUS_LABELS[expense.status])
+                self.add_current_project_attachment.show()
+                self.show_detail_status(PROJECT_STATUS_LABELS[expense.status], expense.status)
             self.expense_form(expense, items)
         else:
             self.detail_title.setText("附件")
-            self.detail_status.setText("随行程导出" if item and item.trip_id is not None else "待整理")
+            if item and item.trip_id is not None:
+                self.show_detail_status("随行程导出", "archived")
+            else:
+                self.show_detail_status("待整理", "unassigned")
         if items:
             active_id = attachment_id or (item.id if item else None)
             if len(items) > 1:
@@ -1567,49 +2315,107 @@ class MainWindow(QMainWindow):
                     invoice_number=draft["invoice_number"], trip_id=draft["trip_id"],
                     amount_role=draft.get("amount_role", "auto"))
 
-    def expense_suggestion(self, items):
-        invoices = [item for item in items if "发票" == self.voucher_draft(item)["kind"]]
-        primary = invoices if invoices else items
-        if len(primary) != 1:
-            return "", ""
-        result = primary[0].recognition or {}
-        return result.get("title") or "", result.get("expense_date") or ""
-
-    def expense_vouchers(self, items):
-        ids = {item.id for item in items}
-        vouchers = {}
+    def expense_voucher_drafts(self, item_ids):
         for item in self.snapshot.attachments:
-            if item.id not in ids:
+            if item.id not in item_ids:
                 continue
             if self.current_attachment is not None and self.current_attachment.id == item.id and self.capture_voucher:
                 draft = self.capture_voucher()
             else:
                 draft = self.voucher_draft(item, self.voucher_drafts.get(item.id))
-            vouchers[item.id] = self.voucher_fields(draft)
-            vouchers[item.id]["trip_id"] = None
-        return vouchers
+            yield item, draft
+
+    def expense_vouchers(self, item_ids):
+        return {item.id: {**self.voucher_fields(draft), "trip_id": None}
+                for item, draft in self.expense_voucher_drafts(item_ids)}
+
+    @staticmethod
+    def preview_cents(text):
+        try:
+            return parse_cents(text)
+        except ValueError:
+            return None
+
+    def draft_export_preview(self, expense, item_ids):
+        if expense.id == 0:
+            # An unsaved project will follow the saved projects when assigning names.
+            expense = replace(expense, id=max((item.id for item in self.snapshot.expenses), default=0) + 1)
+        expenses = tuple(item for item in self.snapshot.expenses if item.id != expense.id) + (expense,)
+        drafts = {
+            item.id: replace(item, expense_id=expense.id, trip_id=None, kind=draft["kind"],
+                             amount_cents=self.preview_cents(draft["amount"]), amount_role=draft["amount_role"],
+                             invoice_number=draft["invoice_number"].strip())
+            for item, draft in self.expense_voucher_drafts(item_ids)
+        }
+        snapshot = replace(self.snapshot, expenses=expenses,
+                           attachments=tuple(drafts.get(item.id, item) for item in self.snapshot.attachments))
+        return preview_expense_files(snapshot, expense.id)
 
     def expense_form(self, expense, items):
+        item_ids = {item.id for item in items}
         box = QWidget()
         fields = QFormLayout(box)
         fields.setContentsMargins(0, 0, 0, 0)
         fields.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        hint_title, hint_day = self.expense_suggestion(items) if expense.status == "pending" else ("", "")
+        hint_title = suggest_expense_title(items) if expense.status == "pending" and not expense.title else ""
         mode = expense.amount_mode
         if mode == "legacy" and expense.amount_cents is None:
             mode = "vouchers"
         new = expense.id == 0
         self.expense_inputs = (
             edit(expense.title or hint_title, "例：购物、住宿 2 晚"),
-            DateField(expense.date or hint_day),
+            DateField(expense.date),
             edit(money(expense.amount_cents), "本笔实际申报金额"),
         )
         title, day, amount = self.expense_inputs
         kind = choices([("请选择", "")] + [(value, value) for value in EXPENSE_KINDS], expense.kind)
-        trip = choices([("选择行程", None)] + [(item.name, item.id) for item in self.snapshot.trips], expense.trip_id)
+        kind.setAccessibleName("支出类型")
+        trip = None
         notes = edit(expense.notes, "日期来源、申报差异或分摊说明")
         fields.addRow("项目名称", title)
-        fields.addRow("发生日期", day)
+        date_row = QWidget()
+        date_layout = QVBoxLayout(date_row)
+        date_layout.setContentsMargins(0, 0, 0, 0)
+        date_layout.setSpacing(2)
+        date_layout.addWidget(day)
+        date_note = label("", "muted")
+        date_note.setAccessibleName("发生日期来源")
+        date_layout.addWidget(date_note)
+        fields.addRow("发生日期", date_row)
+        manually_edited = set()
+        suggestion = None
+
+        def update_date_note():
+            if suggestion is None:
+                return
+            text = suggestion.date_source
+            if suggestion.date and day.text() != suggestion.date:
+                text = f"附件建议 {suggestion.date} · {text}"
+            if suggestion.conflicting_dates:
+                conflict = f"有 {len(suggestion.conflicting_dates)} 个候选日期，请核对"
+                text = f"{text} · {conflict}" if text else conflict
+            date_note.setText(text)
+            date_note.setToolTip("候选日期 " + "、".join(suggestion.conflicting_dates) if suggestion.conflicting_dates else "")
+            date_note.setVisible(bool(text))
+
+        def update_suggestions(changed_item_id=None):
+            nonlocal suggestion
+            if changed_item_id is not None and changed_item_id not in item_ids:
+                return
+            materials = (item for item in self.snapshot.attachments if item.id in item_ids)
+            suggestion = suggest_expense_fields(materials, title=title.text())
+            if not day.text() and "date" not in manually_edited and suggestion.date:
+                day.setText(suggestion.date)
+            if not kind.currentData() and "kind" not in manually_edited and suggestion.kind:
+                kind.setCurrentIndex(kind.findData(suggestion.kind))
+            update_date_note()
+
+        day.edited.connect(lambda: manually_edited.add("date"))
+        day.entry.textChanged.connect(update_date_note)
+        kind.activated.connect(lambda _: manually_edited.add("kind"))
+        title.textChanged.connect(lambda _: update_suggestions())
+        self.update_expense_suggestions = update_suggestions
+        update_suggestions()
         amount_row = QWidget()
         amount_layout = QHBoxLayout(amount_row)
         amount_layout.setContentsMargins(0, 0, 0, 0)
@@ -1622,20 +2428,19 @@ class MainWindow(QMainWindow):
 
         def update_amount():
             try:
-                total = voucher_total_cents(self.expense_vouchers(items).values())
+                total = voucher_total_cents(self.expense_vouchers(item_ids).values())
             except ValueError:
                 total = None
             if mode == "vouchers":
                 amount.setText(money(total))
+            if self.update_export_preview:
+                self.update_export_preview()
             use_total.setEnabled(total is not None)
             keep_amount.hide()
             if total is None:
                 amount_note.setText("附件金额待核，可手动填写申报金额。" if items else "可手动填写申报金额。")
                 return
-            try:
-                claim = parse_cents(amount.text())
-            except ValueError:
-                claim = None
+            claim = self.preview_cents(amount.text())
             text = f"附件合计 ¥{money(total)}"
             if mode == "vouchers":
                 text += " · 随附件更新"
@@ -1671,6 +2476,34 @@ class MainWindow(QMainWindow):
             trip_card, trip = self.trip_field(expense.trip_id, day)
             self.project_form.addWidget(trip_card)
         self.project_form.addWidget(box)
+        if items:
+            file_preview = ProjectExportPreview()
+            self.project_file_preview = file_preview
+            self.project_form.addWidget(file_preview)
+            self.project_file_jump.show()
+
+            def update_export():
+                day_text = day.text().strip()
+                try:
+                    normalized_day = date.fromisoformat(day_text).isoformat()
+                except ValueError:
+                    normalized_day = ""
+                if day_text not in (normalized_day, normalized_day.replace("-", "")):
+                    normalized_day = ""
+                draft = replace(expense, title=title.text().strip(), date=normalized_day,
+                                amount_cents=self.preview_cents(amount.text()), kind=kind.currentData(),
+                                trip_id=trip.currentData() if trip is not None else None)
+                file_preview.show_files(self.draft_export_preview(draft, item_ids))
+                self.project_file_jump.setToolTip(file_preview.summary.text())
+
+            self.update_export_preview = update_export
+            title.textChanged.connect(update_export)
+            day.entry.textChanged.connect(update_export)
+            kind.currentIndexChanged.connect(update_export)
+            if trip is not None:
+                trip.currentIndexChanged.connect(update_export)
+            update_export()
+
         optional = QWidget()
         optional_fields = QFormLayout(optional)
         optional_fields.setContentsMargins(0, 0, 0, 0)
@@ -1680,36 +2513,47 @@ class MainWindow(QMainWindow):
         extra.setCheckable(True)
         extra.setChecked(bool(expense.kind or expense.notes))
         optional.setVisible(extra.isChecked())
+
+        def update_extra_label():
+            value = kind.currentData()
+            extra.setText(f"更多信息（选填） · {value}" if value else "更多信息（选填）")
+
+        kind.currentIndexChanged.connect(update_extra_label)
+        update_extra_label()
         extra.toggled.connect(optional.setVisible)
         self.project_form.addWidget(extra, alignment=Qt.AlignmentFlag.AlignLeft)
         self.project_form.addWidget(optional)
 
+        def capture_fields(status):
+            vouchers = self.expense_vouchers(item_ids)
+            return vouchers, dict(
+                title=title.text(), date=day.text(), amount_cents=None if mode == "vouchers" else parse_cents(amount.text()),
+                amount_mode=mode, kind=kind.currentData(), trip_id=trip.currentData() if trip is not None else None,
+                notes=notes.text(), status=status,
+            )
+
+        self.capture_expense_fields = capture_fields
+
         def save(status):
             try:
-                trip_id = trip.currentData() if expense.category == "差旅" else None
-                if expense.category == "差旅" and status == "included" and trip_id is None:
-                    raise ValueError("请为这个差旅项目选择或新建行程。")
                 active_id = self.current_attachment.id if self.current_attachment else None
-                vouchers = self.expense_vouchers(items)
-                cents = voucher_total_cents(vouchers.values()) if mode == "vouchers" else parse_cents(amount.text())
-                if status == "included" and cents is None:
-                    raise ValueError("请核对附件金额，或手动填写本项目的申报金额。")
-                fields_to_save = dict(
-                    title=title.text(), date=day.text(), amount_cents=cents, amount_mode=mode,
-                    kind=kind.currentData(), trip_id=trip_id, notes=notes.text(), status=status,
-                )
+                vouchers, fields_to_save = capture_fields(status)
+                fields_to_save["pending_ocr_ids"] = self.ocr_jobs.keys()
                 if new:
                     saved = self.store.create_expense_with_vouchers(
                         self.batch_id, expense.category, vouchers, **fields_to_save,
                     )
                 else:
                     saved = self.store.save_expense_with_vouchers(expense.id, vouchers, **fields_to_save)
-            except (ValueError, OSError) as error:
+            except (ValueError, OSError, DatabaseError) as error:
                 self.warn(error)
                 return
             self.clear_new_expense()
-            self.refresh(("expense", saved.id), attachment_id=active_id)
-            self.notify(f"已保存 · {PROJECT_STATUS_LABELS[status]}")
+            if not new and expense.status == "pending" and status == "included":
+                self.select_after_confirmation(saved, active_id)
+            else:
+                self.refresh(("expense", saved.id), attachment_id=active_id)
+                self.notify(f"已保存 · {PROJECT_STATUS_LABELS[status]}")
 
         if expense.status == "archived":
             self.project_form.addWidget(label("这是旧版的材料项目，不计金额。可继续保存，也可核对后计入报销。", "muted"))
@@ -1790,11 +2634,10 @@ class MainWindow(QMainWindow):
             fill_missing()
             result = self.current_recognition
             if self.expense_inputs:
-                title, day, _ = self.expense_inputs
+                title, _, _ = self.expense_inputs
                 if not title.text() and result.get("title"):
                     title.setText(result["title"])
-                if not day.text() and result.get("expense_date"):
-                    day.setText(result["expense_date"])
+                self.update_expense_suggestions()
             self.notify("已将可用候选填入空白字段，请对照原件核对。")
 
         def capture():
@@ -1916,6 +2759,118 @@ class MainWindow(QMainWindow):
         for control in (self.zoom_fit, self.zoom_actual):
             control.setEnabled(bool(ratio))
         self.preview_expand.setEnabled(bool(ratio) or self.preview_dialog is not None)
+        self.preview_text_toggle.setEnabled(bool(ratio))
+        if not ratio:
+            self.preview_text_status.clear()
+            self.preview_text_status.setToolTip("")
+        self.update_preview_ocr_control()
+
+    def set_preview_text_mode(self, enabled):
+        self.preview.set_text_mode(enabled)
+        self.update_preview_tooltip()
+        self.preview_text_status.clear()
+        self.preview_text_status.setToolTip("")
+        self.update_preview_ocr_control()
+        if enabled:
+            self.preview.image.setFocus()
+            self.load_preview_text()
+
+    def update_preview_tooltip(self):
+        if self.preview.text_mode:
+            hint = "拖动选中文字，按 Ctrl+C 复制"
+        elif self.preview_dialog is not None:
+            hint = "双击预览或按 Esc 返回工作台"
+        else:
+            hint = "双击预览放大查看"
+        self.preview.setToolTip(hint)
+
+    def copy_preview_text(self):
+        text = self.preview.selected_text()
+        if text:
+            QApplication.clipboard().setText(text)
+            self.preview_text_status.setText("已复制所选文字")
+
+    def active_preview_text_key(self):
+        if self.preview_key and self.preview.text_mode and self.preview.base_width:
+            page_key = self.preview_key[:2]
+            return (*page_key, page_key in self.preview_forced_ocr)
+        return None
+
+    def update_preview_ocr_control(self):
+        key = self.active_preview_text_key()
+        forced = bool(key and key[2])
+        current = self.preview.page_text
+        native = bool(key and current and current.source == "pdf")
+        self.preview_ocr.setVisible(forced or native)
+        self.preview_ocr.setText("使用 PDF 原文" if forced else "OCR 识别本页")
+        self.preview_ocr.setToolTip(
+            "切换到 PDF 自带的文字层" if forced else "识别本页图像，可读取 PDF 文字层未覆盖的区域"
+        )
+
+    def switch_preview_text_source(self):
+        key = self.active_preview_text_key()
+        if key is None:
+            return
+        page_key = key[:2]
+        if key[2]:
+            self.preview_forced_ocr.discard(page_key)
+        else:
+            self.preview_forced_ocr.add(page_key)
+        self.preview.set_page_text(None)
+        self.preview.image.setFocus()
+        self.load_preview_text()
+
+    def load_preview_text(self):
+        key = self.active_preview_text_key()
+        if key is None:
+            return
+
+        def show(result):
+            self.preview.set_page_text(result)
+            if not result.glyphs:
+                hint = "本页没有可选文字"
+            elif result.source == "ocr":
+                hint = "OCR 文字"
+            else:
+                hint = "拖动选中"
+            self.preview_text_status.setText(hint)
+            self.preview_text_status.setToolTip(hint)
+            self.update_preview_ocr_control()
+
+        if key in self.preview_text_cache:
+            self.preview_text_cache.move_to_end(key)
+            show(self.preview_text_cache[key])
+            return
+        self.preview_text_status.setText("正在读取本页文字…")
+        self.preview_text_status.setToolTip("")
+        self.update_preview_ocr_control()
+        if key in self.pending_preview_text:
+            return
+        self.pending_preview_text.add(key)
+
+        def complete(result):
+            self.pending_preview_text.discard(key)
+            self.preview_text_cache[key] = result
+            if len(self.preview_text_cache) > 8:
+                self.preview_text_cache.popitem(last=False)
+            if self.active_preview_text_key() == key:
+                show(result)
+
+        def failed(message):
+            self.pending_preview_text.discard(key)
+            active = self.active_preview_text_key() == key
+            if key[2]:
+                self.preview_forced_ocr.discard(key[:2])
+            if active:
+                if key[2]:
+                    self.load_preview_text()
+                self.preview_text_status.setText("本页 OCR 失败" if key[2] else "无法读取本页文字")
+                self.preview_text_status.setToolTip(message)
+
+        path, page, force_ocr = key
+        self.run_job(
+            lambda: extract_preview_text(path, page, self.model_dir, force_ocr=force_ocr), complete, failed, priority=1,
+        )
 
     def toggle_preview(self):
         if self.preview_dialog is not None:
@@ -1933,14 +2888,14 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(dialog)
         layout.addWidget(self.preview_panel)
         self.preview_expand.setText("返回工作台")
-        self.preview.setToolTip("双击预览或按 Esc 返回工作台")
+        self.update_preview_tooltip()
 
         def restore_preview():
             self.details_split.insertWidget(1, self.preview_panel)
             self.details_split.setSizes(sizes)
             self.preview_expand.setText("放大查看")
-            self.preview.setToolTip("双击预览放大查看")
             self.preview_dialog = None
+            self.update_preview_tooltip()
             dialog.deleteLater()
 
         dialog.finished.connect(restore_preview)
@@ -1971,6 +2926,7 @@ class MainWindow(QMainWindow):
                 png, count = result
                 if self.preview.show_page(png):
                     self.set_page_controls(count)
+                    self.load_preview_text()
 
         def failed(message):
             if self.preview_key == key:
@@ -2079,7 +3035,7 @@ class MainWindow(QMainWindow):
                 self.warn(error)
                 return
             dialog.accept()
-            QMessageBox.information(self, "已导出", str(output))
+            show_export_completed(self, output, as_zip=as_zip)
 
         folder = button("导出文件夹", lambda: save(False), True)
         zipped = button("导出压缩包", lambda: save(True))

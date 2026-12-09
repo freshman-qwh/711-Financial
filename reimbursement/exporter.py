@@ -8,15 +8,21 @@ import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import quote
 
 import xlsxwriter
 from pypdf import PdfReader, PdfWriter
+from xlsxwriter.url import Url
 
+from .field_suggestions import attachment_recognition_text, has_taxi_evidence, has_toll_evidence
 from .models import CATEGORIES, STATUS_LABELS, Attachment, Expense, Snapshot, money, voucher_total_cents
+from .recognition import MAX_OCR_PDF_PAGES, parse_pages
 
 
 WORKBOOK_NAME = "报销汇总.xlsx"
+COMBINED_TAXI_LABEL = "发票及行程单"
 ALLOWED_SUFFIXES = {".pdf", ".jpg", ".jpeg", ".png"}
 INVALID_NAME_CHARACTERS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 WINDOWS_DEVICE_NAME = re.compile(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)")
@@ -31,6 +37,35 @@ class ExportFile:
     trip_id: int | None
     label: str
     amount_cents: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaxiMerge:
+    pair: tuple[Attachment, ...] = ()
+    existing: tuple[Attachment, ...] = ()
+    page_counts: tuple[int, ...] = ()
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ExpenseExportPreview:
+    files: tuple[ExportFile, ...]
+    merged_files: tuple[ExportFile, ...]
+    taxi_merge: TaxiMerge
+
+
+@dataclass(frozen=True, slots=True)
+class _PdfDetails:
+    page_count: int
+    kind: str
+    title: str
+    combined: bool
+
+
+class _RelativeAttachmentUrl(Url):
+    def _target(self) -> str:
+        # XlsxWriter treats external paths as Windows paths. Package relationships use URI separators.
+        return super()._target().replace("\\", "/")
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +125,43 @@ def _invoice_key(number: str) -> str:
     return "".join(unicodedata.normalize("NFKC", number).split()).casefold()
 
 
+def _invoice_reference(item: Attachment) -> str:
+    if _invoice_key(item.invoice_number):
+        return f"发票号 {item.invoice_number.strip()}"
+    return f"¥{money(item.amount_cents)}"
+
+
+def _verification_warnings(expense: Expense, group: list[Attachment], threshold: int) -> list[str]:
+    invoices = [
+        item for item in group
+        if _attachment_kind(item) == "发票"
+        and item.amount_role != "supporting"
+        and item.amount_cents is not None
+        and item.amount_cents > threshold
+    ]
+    verifications = Counter(
+        _invoice_key(item.invoice_number) for item in group if _attachment_kind(item) == "发票核验"
+    )
+    unmatched = []
+    for item in invoices:
+        key = _invoice_key(item.invoice_number)
+        if key and verifications[key]:
+            verifications[key] -= 1
+        else:
+            unmatched.append(item)
+
+    unconfirmed = unmatched[:verifications[""]]
+    missing = unmatched[verifications[""]:]
+    warnings = []
+    if unconfirmed:
+        references = "、".join(_invoice_reference(item) for item in unconfirmed)
+        warnings.append(f"「{expense.title}」有 {len(unconfirmed)} 张大额发票使用无票号核验附件（{references}），核验票号待核对。")
+    if missing:
+        references = "、".join(_invoice_reference(item) for item in missing)
+        warnings.append(f"「{expense.title}」缺少 {len(missing)} 张大额发票的核验材料（{references}），请补充发票核验。")
+    return warnings
+
+
 def _date_is_valid(value: str) -> bool:
     try:
         return date.fromisoformat(value).isoformat() == value
@@ -116,28 +188,183 @@ def _pdf_page_count(path: Path) -> int:
         return pages
 
 
-def _taxi_pair(
-    expense: Expense, attachments: list[Attachment], issues: list[ExportIssue]
-) -> tuple[Attachment, ...]:
-    if expense.kind != "打车" or expense.status != "included":
-        return ()
-    target = ("expense", expense.id)
-    invoices = [item for item in attachments if item.kind == "发票"]
-    itineraries = [item for item in attachments if item.kind == "行程单"]
+def _is_combined_document(recognition: dict) -> bool:
+    kinds = recognition.get("document_kinds") or ()
+    return "发票" in kinds and "行程单" in kinds
+
+
+def has_combined_pdf_recognition(attachment: Attachment) -> bool:
+    """Check stored OCR evidence for an invoice and itinerary in the same PDF."""
+    return _source_suffix(attachment) == ".pdf" and _is_combined_document(attachment.recognition or {})
+
+
+def _attachment_kind(item: Attachment) -> str:
+    return item.kind or (item.recognition or {}).get("kind") or ""
+
+
+@lru_cache(maxsize=128)
+def _pdf_details(path: Path, _modified_ns: int, _size: int) -> _PdfDetails:
+    """Read the header and available text once for unchanged working copies."""
+    with path.open("rb") as source:
+        reader = PdfReader(source)
+        if reader.is_encrypted:
+            raise ValueError("PDF 已加密")
+        count = len(reader.pages)
+        if not count:
+            raise ValueError("PDF 没有页面")
+        pages = []
+        for index in range(min(count, MAX_OCR_PDF_PAGES)):
+            try:
+                pages.append((index + 1, reader.pages[index].extract_text()))
+            except Exception:
+                # Text extraction can fail even when the page can be copied.
+                continue
+        result = parse_pages(pages)
+    return _PdfDetails(count, result["kind"], result["title"], _is_combined_document(result))
+
+
+def _read_attachment_pdf_details(item: Attachment) -> _PdfDetails | None:
+    if _source_suffix(item) != ".pdf" or _attachment_kind(item) not in {"发票", "行程单", "", "其他"}:
+        return None
+    try:
+        stat = item.path.stat()
+        return _pdf_details(item.path, stat.st_mtime_ns, stat.st_size)
+    except Exception:
+        return None
+
+
+def is_existing_combined_pdf(item: Attachment) -> bool:
+    """Use stored OCR, with a native PDF text fallback for older results."""
+    if has_combined_pdf_recognition(item):
+        return True
+    details = _read_attachment_pdf_details(item)
+    return details is not None and details.combined
+
+
+def taxi_merge_status(expense: Expense, attachments: list[Attachment]) -> TaxiMerge:
+    """Describe an existing combined PDF or the exact pair an export can join."""
+    signals = [expense.title, *(attachment_recognition_text(item) for item in attachments)]
+    kinds = {item.id: _attachment_kind(item) for item in attachments}
+    page_counts = {}
+    existing = []
+    for item in attachments:
+        if has_combined_pdf_recognition(item):
+            existing.append(item)
+            continue
+        details = _read_attachment_pdf_details(item)
+        if details is None:
+            continue
+        page_counts[item.id] = details.page_count
+        kinds[item.id] = kinds[item.id] or details.kind
+        signals.append(details.title)
+        if details.combined:
+            existing.append(item)
+    if existing:
+        return TaxiMerge(existing=tuple(existing))
+    if expense.status == "archived" or any(has_toll_evidence(text) for text in signals):
+        return TaxiMerge()
+    if expense.kind != "打车" and not any(has_taxi_evidence(text) for text in signals):
+        return TaxiMerge()
+
+    invoices = [item for item in attachments if kinds[item.id] == "发票"]
+    itineraries = [item for item in attachments if kinds[item.id] == "行程单"]
     if len(invoices) != 1 or len(itineraries) != 1:
-        issues.append(ExportIssue(f"「{expense.title}」需要各一份发票和行程单，现按分开方式导出。", False, target))
-        return ()
+        return TaxiMerge(reason="需要各一份发票和行程单")
     pair = (invoices[0], itineraries[0])
     if any(_source_suffix(item) != ".pdf" for item in pair):
-        issues.append(ExportIssue(f"「{expense.title}」的发票或行程单为图片，现按分开方式导出。", False, target))
-        return ()
-    try:
-        for item in pair:
-            _pdf_page_count(item.path)
-    except Exception:
-        issues.append(ExportIssue(f"「{expense.title}」有加密或无法读取的 PDF，现按分开方式导出。", False, target))
-        return ()
-    return pair
+        return TaxiMerge(reason="的发票或行程单为图片")
+    if any(item.id not in page_counts for item in pair):
+        return TaxiMerge(reason="有加密或无法读取的 PDF")
+    return TaxiMerge(pair=pair, page_counts=tuple(page_counts[item.id] for item in pair))
+
+
+def _expense_groups(snapshot: Snapshot) -> dict[int, list[Attachment]]:
+    groups: dict[int, list[Attachment]] = defaultdict(list)
+    for item in sorted(snapshot.attachments, key=lambda row: row.id):
+        if item.expense_id is not None:
+            groups[item.expense_id].append(item)
+    return groups
+
+
+def _expense_prefixes(
+    expenses: tuple[Expense, ...], groups: dict[int, list[Attachment]],
+) -> dict[int, str]:
+    entries = []
+    for expense in sorted(expenses, key=lambda row: (row.date, row.id)):
+        title = expense.title
+        for item in groups[expense.id]:
+            if number := item.invoice_number.strip():
+                title = title.replace(number, "")
+        base = f"{_date_in_filename(expense.date)}-{_clean_name(title, '费用', 38)}"
+        folder = (expense.category, expense.trip_id if expense.category == "差旅" else None)
+        entries.append((expense.id, folder, base))
+    # Reserve literal titles such as "打车-02" before assigning numbered prefixes.
+    taken = {(folder, base.casefold()) for _, folder, base in entries}
+    counters = Counter()
+    prefixes = {}
+    for expense_id, folder, base in entries:
+        key = (folder, base.casefold())
+        counters[key] += 1
+        if counters[key] == 1:
+            prefixes[expense_id] = base
+            continue
+        while True:
+            prefix = f"{base}-{counters[key]:02d}"
+            candidate = (folder, prefix.casefold())
+            if candidate not in taken:
+                prefixes[expense_id] = prefix
+                taken.add(candidate)
+                break
+            counters[key] += 1
+    return prefixes
+
+
+def _expense_files(
+    expense: Expense,
+    group: list[Attachment],
+    prefix: str,
+    taxi_merge: TaxiMerge,
+    used_paths: set[str],
+    *,
+    merge_taxi: bool,
+) -> tuple[ExportFile, ...]:
+    files = []
+    pair = taxi_merge.pair if merge_taxi else ()
+    if pair:
+        amount = money(expense.amount_cents) or "金额待核"
+        name = _unique_path(f"{prefix}-{COMBINED_TAXI_LABEL}-{amount}.pdf", used_paths)
+        files.append(ExportFile(
+            name, pair, expense.id, expense.category, expense.trip_id, COMBINED_TAXI_LABEL, expense.amount_cents,
+        ))
+    paired_ids = {item.id for item in pair}
+    existing_ids = {item.id for item in taxi_merge.existing}
+    verified_kinds = {item.id: kind for item, kind in zip(taxi_merge.pair, ("发票", "行程单"))}
+    label_counts: Counter[str] = Counter()
+    for item in group:
+        if item.id in paired_ids:
+            continue
+        kind = _attachment_kind(item) or verified_kinds.get(item.id, "")
+        label = COMBINED_TAXI_LABEL if item.id in existing_ids else _clean_name(kind, "其他", 12)
+        amount = item.amount_cents if item.amount_cents is not None else expense.amount_cents
+        amount_part = f"-{money(amount) or '金额待核'}" if label != "说明" else ""
+        label_counts[label] += 1
+        index = label_counts[label]
+        sequence = f"-{index:02d}" if index > 1 else ""
+        name = _unique_path(f"{prefix}-{label}{amount_part}{sequence}{_source_suffix(item)}", used_paths)
+        files.append(ExportFile(name, (item,), expense.id, expense.category, expense.trip_id, label, amount))
+    return tuple(files)
+
+
+def preview_expense_files(snapshot: Snapshot, expense_id: int) -> ExpenseExportPreview:
+    """Use batch-wide project names while inspecting PDFs only for the open project."""
+    expense = next(item for item in snapshot.expenses if item.id == expense_id)
+    groups = _expense_groups(snapshot)
+    prefix = _expense_prefixes(snapshot.expenses, groups)[expense_id]
+    group = groups[expense_id]
+    status = taxi_merge_status(expense, group)
+    files = _expense_files(expense, group, prefix, status, set(), merge_taxi=False)
+    merged = _expense_files(expense, group, prefix, status, set(), merge_taxi=True) if status.pair else ()
+    return ExpenseExportPreview(files, merged, status)
 
 
 def build_plan(
@@ -191,7 +418,7 @@ def build_plan(
             if _date_is_valid(expense.date) and not trip.start_date <= expense.date <= trip.end_date:
                 warn(f"「{title}」的发生日期 {expense.date} 超出行程「{trip.name}」（{trip.start_date} 至 {trip.end_date}），可编辑行程日期或核对项目日期。", target)
 
-    attached: dict[int, list[Attachment]] = defaultdict(list)
+    attached = _expense_groups(snapshot)
     trip_materials: list[Attachment] = []
     invoice_expenses: dict[str, int] = {}
     for item in snapshot.attachments:
@@ -208,8 +435,7 @@ def build_plan(
             else:
                 block(f"「{item.original_name}」尚未归到报销项目或差旅行程。", target)
             continue
-        attached[expense.id].append(item)
-        if item.kind == "发票" and item.amount_role != "supporting" and expense.status == "included":
+        if _attachment_kind(item) == "发票" and item.amount_role != "supporting" and expense.status == "included":
             key = _invoice_key(item.invoice_number)
             if key:
                 first = invoice_expenses.setdefault(key, expense.id)
@@ -254,11 +480,12 @@ def build_plan(
 
     used_paths = {WORKBOOK_NAME.casefold()}
     files: list[ExportFile] = []
+    prefixes = _expense_prefixes(snapshot.expenses, attached)
     for expense in sorted(snapshot.expenses, key=lambda row: (row.date, row.id)):
         if expense.category not in category_folders:
             continue
         target = ("expense", expense.id)
-        group = sorted(attached[expense.id], key=lambda row: row.id)
+        group = attached[expense.id]
         if not group and expense.status == "included":
             warn(f"「{expense.title}」还没有附件，请核对是否需要补件。", target)
         if expense.status == "included" and expense.amount_mode == "legacy" and expense.amount_cents is not None:
@@ -269,42 +496,17 @@ def build_plan(
                     f"¥{money(voucher_total)} 不一致，请定位后核对。",
                     target,
                 )
-        if receipt_threshold_cents is not None and not any(
-            item.kind == "发票核验" for item in group
-        ):
-            has_large_invoice = any(
-                item.kind == "发票"
-                and (item.amount_cents if item.amount_cents is not None else expense.amount_cents or 0)
-                > receipt_threshold_cents
-                for item in group
-            )
-            if has_large_invoice and expense.status == "included":
-                warn(f"「{expense.title}」的发票金额超过提示门槛，请核对是否需要补充发票核验。", target)
+        if expense.status == "included" and receipt_threshold_cents is not None:
+            for message in _verification_warnings(expense, group, receipt_threshold_cents):
+                warn(message, target)
         folder = category_folders[expense.category]
         if expense.category == "差旅" and expense.trip_id in trip_folders:
             folder += f"/{trip_folders[expense.trip_id]}"
-        title = expense.title
-        for item in group:
-            number = item.invoice_number.strip()
-            if number:
-                title = title.replace(number, "")
-        prefix = f"{folder}/{_date_in_filename(expense.date)}-{_clean_name(title, '费用', 38)}"
-        pair = _taxi_pair(expense, group, issues) if merge_taxi else ()
-        if pair:
-            label = "发票及行程单"
-            name = _unique_path(f"{prefix}-{label}-{money(expense.amount_cents)}.pdf", used_paths)
-            files.append(
-                ExportFile(name, pair, expense.id, expense.category, expense.trip_id, label, expense.amount_cents)
-            )
-        paired_ids = {item.id for item in pair}
-        for item in group:
-            if item.id in paired_ids:
-                continue
-            label = _clean_name(item.kind, "其他", 12)
-            amount = item.amount_cents if item.amount_cents is not None else expense.amount_cents
-            amount_part = f"-{money(amount) or '金额待核'}" if label != "说明" else ""
-            name = _unique_path(f"{prefix}-{label}{amount_part}{_source_suffix(item)}", used_paths)
-            files.append(ExportFile(name, (item,), expense.id, expense.category, expense.trip_id, label, amount))
+        prefix = f"{folder}/{prefixes[expense.id]}"
+        status = taxi_merge_status(expense, group)
+        if merge_taxi and status.reason:
+            warn(f"「{expense.title}」{status.reason}，现按分开方式导出。", target)
+        files.extend(_expense_files(expense, group, prefix, status, used_paths, merge_taxi=merge_taxi))
 
     for item in sorted(trip_materials, key=lambda row: row.id):
         trip = trips[item.trip_id]
@@ -403,7 +605,10 @@ def _write_workbook(plan: ExportPlan, path: Path) -> None:
             files.write_row(row, 0, [item.expense_id, item.category, trip_names.get(item.trip_id, ""), item.label])
             if item.amount_cents is not None:
                 files.write_number(row, 4, item.amount_cents / 100, amount)
-            files.write_string(row, 5, item.relative_path)
+            link = _RelativeAttachmentUrl(f"external:{quote(item.relative_path, safe='/')}")
+            link.text = item.relative_path
+            if files.write_url(row, 5, link) != 0:
+                files.write_string(row, 5, item.relative_path)
             supplemental = item.expense_id is None or all(a.amount_role == "supporting" for a in item.attachments)
             files.write_string(row, 6, "补充材料，不计金额" if supplemental else "金额以费用明细的计入金额为准")
 

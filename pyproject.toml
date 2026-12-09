@@ -1,6 +1,6 @@
 [project]
 name = "lab-reimbursement"
-version = "0.1.5"
+version = "0.2.0"
 description = "课题组报销整理工作台"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -9,8 +9,7 @@ dependencies = [
     "Pillow>=11,<13",
     "pypdf>=5,<8",
     "xlsxwriter>=3.2,<4",
-    "rapidocr>=3.4,<4",
-    "onnxruntime>=1.20,<2",
+    "rapidocrlite==5.0.0a16",
 ]
 
 [dependency-groups]
